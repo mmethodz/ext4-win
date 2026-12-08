@@ -154,22 +154,52 @@ def prepare_guest(value):
 def guest_payload(name):
     return ('Native indexed create: '+name+'\n').encode('utf-8')
 
+
+def native_namespace_api():
+    kernel = C.WinDLL('kernel32',use_last_error=True)
+    ptr,u32 = C.c_void_p,C.c_uint32
+    kernel.CreateFileW.argtypes = [C.c_wchar_p,u32,u32,ptr,u32,u32,ptr]
+    kernel.CreateFileW.restype = ptr
+    kernel.CreateDirectoryW.argtypes = [C.c_wchar_p,ptr]
+    kernel.CreateDirectoryW.restype = C.c_int
+    kernel.CloseHandle.argtypes = [ptr]
+    kernel.CloseHandle.restype = C.c_int
+    return kernel
+
+
+def native_creation_refusal(kernel, path, is_directory=False, expected=(50,)):
+    """Capture Win32 status at the native boundary, without the Python CRT."""
+    C.set_last_error(0)
+    handle = None
+    if is_directory:
+        allowed = bool(kernel.CreateDirectoryW(str(path),None))
+    else:
+        # GENERIC_WRITE, share read/write/delete, CREATE_NEW, normal attributes.
+        handle = kernel.CreateFileW(str(path),0x40000000,7,None,1,0x80,None)
+        allowed = handle != C.c_void_p(-1).value
+    error = 0 if allowed else C.get_last_error()
+    close_error = None
+    if allowed and not is_directory:
+        C.set_last_error(0)
+        if not kernel.CloseHandle(handle): close_error = C.get_last_error()
+    result = dict(path=str(path),operation='CreateDirectoryW' if is_directory else 'CreateFileW(CREATE_NEW)',
+        allowed=allowed,actual_winerror=error,expected_winerrors=list(expected),close_error=close_error)
+    print('NATIVE_NAMESPACE_PROBE '+json.dumps(result),flush=True)
+    if allowed or error not in expected:
+        raise ValueError('Native namespace refusal differs: '+json.dumps(result))
+    return error
+
+
 def guest_default_acl(value, phase):
     parent = Path(value)/ACL_DIRECTORY
     if sorted(p.name for p in parent.iterdir()) != [ACL_READABLE]:
         raise ValueError('Default-ACL fixture namespace differs before refusal checks')
     if (parent/ACL_READABLE).read_bytes() != ACL_PAYLOAD:
         raise ValueError('Default-ACL fixture ordinary native read failed')
+    kernel = native_namespace_api()
     errors = {}
     for name,is_directory in (('must-refuse-file.txt',False),('must-refuse-directory',True)):
-        try:
-            if is_directory: (parent/name).mkdir()
-            else:
-                with (parent/name).open('xb'): pass
-        except OSError as error:
-            if error.winerror != 50: raise
-            errors[name] = error.winerror
-        else: raise ValueError('Default-ACL namespace creation was accepted')
+        errors[name] = native_creation_refusal(kernel,parent/name,is_directory)
     if sorted(p.name for p in parent.iterdir()) != [ACL_READABLE] or (parent/ACL_READABLE).read_bytes() != ACL_PAYLOAD:
         raise ValueError('Default-ACL refusal changed existing namespace/data')
     print('DEFAULT_ACL_NATIVE_REFUSAL_ACK '+json.dumps(dict(phase=phase,read=True,enumeration=True,
@@ -184,7 +214,7 @@ def guest(value,phase='Initial'):
             raise ValueError('Unexpected indexed source names')
         # Retain a directory handle with native enumeration state across create,
         # then restart that same handle and require the new name to appear.
-        kernel = C.WinDLL('kernel32',use_last_error=True)
+        kernel = native_namespace_api()
         ptr,u32 = C.c_void_p,C.c_uint32
         kernel.CreateFileW.argtypes = [C.c_wchar_p,u32,u32,ptr,u32,u32,ptr]
         kernel.CreateFileW.restype = ptr
@@ -219,14 +249,10 @@ def guest(value,phase='Initial'):
                     offset += step
             if sorted(names) != sorted(NAMES+CREATED): raise ValueError('Restarted same-handle enumeration omitted/duplicated names')
         finally: kernel.CloseHandle(handle)
-        try:
-            with (directory_path/'CASETWIN').open('xb'): pass
-        except FileExistsError: pass
-        else: raise ValueError('Indexed case-fold collision was accepted')
-        try: (directory_path/'must-refuse-mkdir').mkdir()
-        except OSError as error:
-            if error.winerror != 50: raise
-        else: raise ValueError('Unsupported indexed mkdir was accepted')
+        # FileExistsError previously covered both native exists codes; capture
+        # them directly so a CRT errno translation cannot obscure the result.
+        native_creation_refusal(kernel,directory_path/'CASETWIN',expected=(80,183))
+        native_creation_refusal(kernel,directory_path/'must-refuse-mkdir',True)
         print('INDEXED_NATIVE_CREATE_ACK',flush=True)
     if sorted(p.name for p in directory_path.iterdir()) != sorted(NAMES+CREATED):
         raise ValueError('Native indexed namespace differs after creation/restart')

@@ -30,6 +30,8 @@ Choose the numeric UID and GID used by the intended Linux account. For supported
 
 An elevated administrator or LocalSystem uses the root role, so new files normally receive UID/GID `0:0`, with the same setgid-parent group inheritance. Run applications normally to create files under the account's mapped Linux identity. An unmapped ordinary account cannot create new files even where the directory's other-mode bits permit writing.
 
+Linux ownership checks also cover a writer with UID `1000` and primary GID `100`. Files and directories received `1000:100` in an ordinary parent and `1000:2000` under a setgid parent owned by group `2000`. A new directory under the setgid parent received mode `2755`. Stock Linux tools verified the resulting inodes on filesystems with ordinary and explicitly seeded metadata checksums. [Ownership regression](tests/create_ownership.py)
+
 | Windows caller | Access on the read-only volume |
 |---|---|
 | Ordinary process of a mapped user | Owner bits first, then a matching primary group. Otherwise each requested bit must be present in both group and other, because Linux supplementary membership is unknown. A mapped user can read their own mode-0600 file and search their own mode-0700 directory. |

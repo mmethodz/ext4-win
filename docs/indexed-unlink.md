@@ -21,13 +21,25 @@ Ordinary mapped callers supply their numeric UID and primary GID to creation, an
 
 `tests/indexed_create.py` executes the production namespace transaction, metadata batching and JBD2 code through memory-backed Windows host adapters, then gives the resulting filesystems to stock Linux. Five Linux-created profiles cover 4 KiB half-MD4 with metadata checksums, 1 KiB TEA with checksum seeds, checksum-free legacy hashing, superblock-selected unsigned hashing, and legacy group-descriptor checksums.
 
-The `linux-create-v3` run completed 15 real creates across those profiles, including Unicode names. Linux performed 3,530 exact indexed lookups, checked UID/GID `1000:1000`, mode `0644` and link count one on every new file, wrote another file, and passed all ten strict `e2fsck -fn` checks before and after the Linux mount. The adapter also covered free records, exact slack and collision-continuation boundaries, and 53 refusal cases. Refusals checked byte preservation and absence of transaction/allocation activity. These are host-adapter and Linux interoperability results; mounted Windows and crash-injection proof for indexed insertion remain pending.
+The `linux-create-v4` run completed 15 real creates across those profiles, including Unicode names. Linux performed 3,530 exact indexed lookups, checked UID/GID `1000:1000`, mode `0644` and link count one on every new file, wrote another file, and passed all ten strict `e2fsck -fn` checks before and after the Linux mount. The adapter also covered free records, exact slack and collision-continuation boundaries, and 53 refusal cases. Refusals checked byte preservation and absence of transaction/allocation activity. These results exercise host adapters; the separate mounted-driver result follows below. Crash-injection coverage for indexed insertion remains pending.
 
 ```text
 Windows  python tests/indexed_create.py suite build/indexed-create-check/RUN-NAME
 ```
 
-The suite requires the Windows build toolchain and its Linux e2fsprogs/mount environment. Reports remain under the selected new run directory; the suite removes its run-owned generated images after the final check, including failures. The completed evidence is in `build/indexed-create-check/linux-create-v3/{host-results,linux-results,image-cleanup}.json`.
+The suite requires the Windows build toolchain and its Linux e2fsprogs/mount environment. Reports remain under the selected new run directory; the suite removes its run-owned generated images after the final check, including failures. The completed evidence is in `build/indexed-create-check/linux-create-v4/{host-results,linux-results,image-cleanup}.json`.
+
+## Mounted Windows insertion
+
+The standard `0.71.1.5` driver passed the `indexed-create-native-v3` two-boot Windows Server 2025 test on a Linux-created, checksummed 4 KiB filesystem. The disposable device reported 512-byte logical and 4096-byte physical sectors. Both boots verified the installed SYS SHA-256 as `4b83bfcf46f2f893e81eb10501ee09320b533552be2d26919e314c67f0010f84`.
+
+Ordinary Windows file handles created three indexed files, wrote and synced their payloads, and read them back. Enumeration restarted on an already-open directory handle saw the new names. Windows cleanly dismounted, cold-started and read the files again. The htree root remained byte-identical, and GPT, surrounding bytes and the VHD footer were preserved. This workload ran as SYSTEM/root: Linux verified UID/GID `0:0`, mode `0644` and one link on the new files. It does not establish mapped-user token coverage for indexed creation.
+
+Direct Win32 probes rejected a folded-name collision with error 80 and indexed directory creation with error 50. On both Windows boots, a separate inline-default-ACL directory still permitted reads and enumeration while regular-file and directory creation each returned exact Win32 error 50. Stock Linux verified that the default ACL and existing data were unchanged, no access ACL was present, and neither refused name existed.
+
+The independent Linux oracle checked all 706 indexed names and their contents, wrote another file, and passed strict `e2fsck -fn` before mounting and after unmounting. This is clean-dismount and cold-remount evidence for the stated profile; it adds no indexed leaf-splitting, deeper-tree or crash-injection coverage.
+
+The checked-in [guest runner](../tests/guest/qemu_indexed_create.py) and [fixture, workload and Linux oracle](../tests/indexed_create.py) reproduce the test. The completed run's `native-indexed-create-result.json`, `default-acl-native-results.json`, `linux-results.json` and `image-cleanup.json` are under `build/vm/standalone/indexed-create-runs/indexed-create-native-v3`. All five run-owned images and the consumed source VHD were removed after their final checks; small logs and reports remain.
 
 ## Existing unlink path
 
