@@ -12,6 +12,8 @@ The implementation serializes native mutations per volume and checkpoints each c
 
 The on-disk contract is standard ext4 and JBD2 in both directions. After a clean Windows dismount, stock Linux must mount the disk normally. After a power loss, Linux must be able to replay committed work using the volume alone. The reverse handoff must recover Linux transactions before Windows exposes the namespace. Windows account mappings and persistent drive letters live on the Windows machine. [Linux ext4 journal format](https://docs.kernel.org/filesystems/ext4/journal.html)
 
+A Windows guest using the fixture-bound research driver replayed a Linux journal on a generated checksummed 512n volume. An ordinary Windows account mapped to `1000:1000` appended to a mode-`0640` file and created a mode-`0644` file. An unmapped account received access denied on the protected file. A stock Ubuntu kernel then booted with that volume as its ext4 root, read the Windows-written data with the expected numeric owners and modes, and wrote as UID 1000. Strict Linux filesystem checks passed. The standard driver still requires a larger verified atomic write unit for writable mounts with metadata checksums. [Reproduce the Windows and Linux boot test](docs/mapped-linux-boot-test.md)
+
 ## Map a Windows user
 
 From an elevated PowerShell in the package directory, use an existing local or domain user and the UID and primary GID from Linux. The names and numbers below are examples.

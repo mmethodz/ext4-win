@@ -14,7 +14,8 @@ import sys
 from lab_artifacts import dispose_run_images, run_guest_stopped, validate_run_directory
 
 REGISTERED_HANDOFF_ROOTS = {'qemu_indexed_unlink':
-    Path(__file__).resolve().parents[2]/'build/vm/standalone/indexed-runs'}
+    Path(__file__).resolve().parents[2]/'build/vm/standalone/indexed-runs',
+    'qemu_lab512n_replay': Path(__file__).resolve().parents[2]/'build/vm/standalone/lab512n-replay-runs'}
 
 
 @contextmanager

@@ -61,14 +61,14 @@ def debug_stdout(image, text):
                                    stderr=subprocess.DEVNULL, timeout=60)
 
 
-def make_base(directory, identity, tools):
+def make_base(directory, identity, tools, *, seed=None):
     image = directory / 'base.raw'
     with image.open('xb') as stream:
         stream.truncate(SIZE)
     tools.run('mke2fs', '-q', '-F', '-t', 'ext4', '-b', BS, '-I', 256,
               '-O', '64bit,extent,metadata_csum,^orphan_file,^metadata_csum_seed',
               '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-M', '/ext4lab-input',
-              '-U', identity, '-L', LABEL, image)
+              '-U', identity, '-L', LABEL, *(['-d', seed] if seed else []), image)
     tools.fsck(image)
     return image
 
