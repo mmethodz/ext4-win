@@ -20,7 +20,8 @@ class IndexedCreateLifecycle(unittest.TestCase):
         self.source = self.root/'indexed-create.vhd'
         self.source.write_bytes(b'plain generated test bytes, not a disk image')
         manifest = dict(producer='indexed_create.prepare_guest',consumer='qemu_indexed_create',
-            fixture=self.source.name,fixture_sha256=hashlib.sha256(self.source.read_bytes()).hexdigest())
+            fixture=self.source.name,fixture_sha256=hashlib.sha256(self.source.read_bytes()).hexdigest(),
+            default_acl=dict(inline=True,access_acl_absent=True,external_xattr_block=0,inline_xattr_indexes=[3]))
         (self.root/'guest-fixture.json').write_text(json.dumps(manifest))
 
     def result(self,stopped):
@@ -54,5 +55,24 @@ class IndexedCreateLifecycle(unittest.TestCase):
         (self.root/'guest-fixture.json').write_text('{}')
         with self.assertRaises(ValueError): runner.run('wrong',self.source,self.root)
         self.assertTrue(self.source.exists())
+
+    def test_source_without_verified_default_only_acl_is_not_claimed(self):
+        path = self.root/'guest-fixture.json'
+        manifest = json.loads(path.read_text()); manifest['default_acl']['access_acl_absent'] = False
+        path.write_text(json.dumps(manifest))
+        with patch.object(runner,'_run') as work:
+            with self.assertRaises(ValueError): runner.run('wrongacl',self.source,self.root)
+            work.assert_not_called()
+        self.assertTrue(self.source.exists())
+
+    def test_acl_ack_requires_both_failures_and_exact_phase(self):
+        value = dict(phase='Initial',read=True,enumeration=True,file_create_error=50,mkdir_error=50)
+        def line(): return 'DEFAULT_ACL_NATIVE_REFUSAL_ACK '+json.dumps(value)
+        self.assertEqual(runner.default_acl_ack(line(),'Initial'),value)
+        for update in (dict(phase='AfterRestart'),dict(file_create_error=5),dict(mkdir_error=0),dict(read=False)):
+            invalid = dict(value,**update)
+            with self.assertRaises(ValueError): runner.default_acl_ack('DEFAULT_ACL_NATIVE_REFUSAL_ACK '+json.dumps(invalid),'Initial')
+        for text in ('',line()+'\n'+line()):
+            with self.assertRaises(ValueError): runner.default_acl_ack(text,'Initial')
 
 if __name__ == '__main__': unittest.main()

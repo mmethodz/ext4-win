@@ -13,7 +13,7 @@ def build_host():
     out = ROOT/'build/indexed-create-check/host'; out.mkdir(parents=True, exist_ok=True)
     compiler = vc/'bin/Hostx64/x64'
     km = wdk/'Include'/build.KIT/'km'
-    includes = [build.SOURCE/'include', build.SOURCE/'include/linux', km, km/'crt',
+    includes = [out, build.SOURCE/'include', build.SOURCE/'include/linux', km, km/'crt',
         sdk/'Include'/build.KIT/'shared', vc/'include']
     flags = ['/nologo','/c','/O2','/Gy','/Zl','/GS-','/Z7','/D_AMD64_', '/DAMD64',
         '/D_WIN64','/D_WIN32_WINNT=0x0A00','/DNTDDI_VERSION=0x0A000008',
@@ -23,6 +23,7 @@ def build_host():
     hashes_source = out/'indexed_hash.c'
     hashes_source.write_text(prefix+'\n'+function(hashes, 'int ext3_dirhash('))
     generic = (build.SOURCE/'ext3/generic.c').read_text()
+    (out/'needs_acl.inc').write_text(function(generic, 'static BOOLEAN Ext2NeedsAcl('))
     helpers = [function(generic, result+' '+name+'(') for result,name in (
         ('ext4_fsblk_t','ext4_inode_bitmap'), ('ext4_fsblk_t','ext4_inode_table'),
         ('__u32','ext4_free_inodes_count'), ('__u32','ext4_used_dirs_count'),

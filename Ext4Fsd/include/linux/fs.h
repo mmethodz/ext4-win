@@ -103,6 +103,7 @@ struct inode {
     __u32               i_crtime_extra;     /* extra File creation time (nsec << 2 | epoch) */
     __u64               i_file_acl;
     BOOLEAN             i_needs_acl;    /* permissions require extended-attribute evaluation */
+    BOOLEAN             i_has_default_acl; /* child creation requires ACL inheritance */
 };
 
 //

@@ -23,10 +23,10 @@ def body(source, expression):
     return source[match.start():end] + '\n'
 
 
-def build_host():
+def build_host(output=None):
     sdk, vc = build.windows_sdk(), build.msvc()
     wdk = build.windows_wdk(sdk)
-    out = ROOT / 'build/open-cache-tests'
+    out = Path(output).resolve() if output else ROOT / 'build/open-cache-tests'
     out.mkdir(parents=True, exist_ok=True)
     source = (build.SOURCE / 'ext3/generic.c').read_text()
     (out / 'needs_acl.inc').write_text(body(source, r'(?m)^static BOOLEAN Ext2NeedsAcl\('))
@@ -48,7 +48,7 @@ def build_host():
                'TestCacheInitialize', 'TestRealSubject', 'TestRunSubjects', 'TestRunRealSubjects',
                'TestFailNextSave', 'Ext2DestroyUserMap',
                'Ext4IdentityGeneration', 'Ext4InvalidateIdentityCache', 'Ext4LookupIdentityCache',
-               'TestInodeInitialize', 'TestInodeRaw', 'TestInodeRead', 'TestInodeAction', 'TestInodeFlags',
+               'TestInodeInitialize', 'TestInodeRaw', 'TestInodeImport', 'TestInodeRead', 'TestInodeAction', 'TestInodeFlags',
                'TestInodeEpoch', 'TestInodeStore', 'TestInodeStats', 'TestInodeCached', 'TestRunInodes',
                'TestLoadBufferFailure', 'TestPoolAllocation', 'TestPoolLastFlags', 'TestMode']
     lib = sdk / 'Lib' / build.KIT / 'um/x64'

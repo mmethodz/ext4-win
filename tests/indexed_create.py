@@ -23,6 +23,13 @@ PROFILES = (("4k-md4",4096,1,1,False,True), ("1k-tea-seed",1024,2,1,True,True),
             ("4k-gdt",4096,1,1,False,False))
 NAMES = [f'file{i:04d}.txt' for i in range(700)] + ['CaseTwin', 'Mäkinen-日本.txt', 'Äpfel.txt']
 CREATED = ['windows-new.txt', 'Ünicode-日本.txt', 'third-native.txt']
+ACL_DIRECTORY = 'default-acl'
+ACL_READABLE = 'readable.txt'
+ACL_PAYLOAD = b'Linux inline default ACL: ordinary native reads remain available.\n'
+# Linux POSIX ACL xattr ABI, version 2: owner rwx, group r-x, other ---.
+# Setting this through Linux lets ext4 choose its canonical inline encoding.
+DEFAULT_ACL = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', tag, permissions, 0xffffffff)
+    for tag, permissions in ((1, 7), (4, 5), (32, 0)))
 
 def command(*args, accepted=(0,)):
     result = subprocess.run([str(x) for x in args], capture_output=True, text=True, encoding='utf-8')
@@ -71,18 +78,68 @@ def prepare(value, profiles=PROFILES):
         print(f'{label}: Linux htree created, strict fsck clean',flush=True)
     (folder/'populate.txt').unlink()
 
+def seed_guest_default_acl(folder, image):
+    mount = folder/'acl-seed-mnt'; mount.mkdir()
+    command('mount','-t','ext4','-o','loop,rw,nodev,nosuid,noexec',image,mount)
+    try:
+        parent = mount/ACL_DIRECTORY
+        parent.mkdir(mode=0o755)
+        (parent/ACL_READABLE).write_bytes(ACL_PAYLOAD)
+        os.chown(parent,1000,1000)
+        os.setxattr(parent,'system.posix_acl_default',DEFAULT_ACL)
+        if os.getxattr(parent,'system.posix_acl_default') != DEFAULT_ACL:
+            raise ValueError('Linux default ACL differs from the intended fixture')
+        if 'system.posix_acl_access' in os.listxattr(parent):
+            raise ValueError('Default-only fixture unexpectedly has an access ACL')
+        os.sync()
+    finally:
+        command('umount',mount)
+        mount.rmdir()
+    fsck = command('e2fsck','-fn',image)
+    imap = command('debugfs','-R',f'imap /{ACL_DIRECTORY}',image)
+    match = re.search(r'Inode (\d+).*?located at block (\d+), offset (0x[0-9a-fA-F]+)',imap,re.S)
+    if not match: raise ValueError(imap)
+    ino,table,slot = int(match[1]),int(match[2]),int(match[3],16)
+    raw = image.read_bytes()[table*4096+slot:table*4096+slot+256]
+    external = struct.unpack_from('<I',raw,104)[0] | (struct.unpack_from('<H',raw,118)[0] << 32)
+    start = 128 + struct.unpack_from('<H',raw,128)[0]
+    if external or struct.unpack_from('<I',raw,start)[0] != 0xea020000:
+        raise ValueError('Expected inline default ACL with no external xattr block')
+    cursor, indexes = start+4, []
+    while cursor+16 <= len(raw) and struct.unpack_from('<I',raw,cursor)[0]:
+        length,index,_,value_inode,size,_ = struct.unpack_from('<BBHIII',raw,cursor)
+        if value_inode: raise ValueError('Expected an inline ACL value')
+        indexes.append(index)
+        cursor += (16+length+3)&~3
+    if 3 not in indexes or 2 in indexes:
+        raise ValueError('Raw inline xattrs do not contain a default-only POSIX ACL')
+    result = dict(directory=ACL_DIRECTORY,read_file=ACL_READABLE,payload_hex=ACL_PAYLOAD.hex(),
+        linux_xattr_hex=DEFAULT_ACL.hex(),access_acl_absent=True,inline=True,
+        inode=ino,inode_offset=table*4096+slot,external_xattr_block=external,
+        inline_xattr_indexes=indexes,e2fsck=fsck,
+        debugfs_stat=command('debugfs','-R',f'stat /{ACL_DIRECTORY}',image),
+        debugfs_xattrs=command('debugfs','-R',f'ea_list /{ACL_DIRECTORY}',image))
+    (folder/'default-acl-seed.json').write_text(json.dumps(result,indent=2))
+    return result
+
+
 def prepare_guest(value):
     from make_fixture import build
     folder = directory(value); folder.mkdir(parents=True,exist_ok=False)
     raw = folder/'4k-md4.raw'; image = folder/'indexed-create.vhd'
     try:
         prepare(folder,(PROFILES[0],))
+        acl = seed_guest_default_acl(folder,raw)
+        manifest_path = folder/'4k-md4.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest.update(default_acl=acl,sha256=hashlib.sha256(raw.read_bytes()).hexdigest())
+        manifest_path.write_text(json.dumps(manifest,indent=2))
         build(image)
         with image.open('r+b') as out,raw.open('rb') as source:
             out.seek(1024**2)
             import shutil
             shutil.copyfileobj(source,out)
-        manifest = json.loads((folder/'4k-md4.json').read_text())
+        manifest = json.loads(manifest_path.read_text())
         manifest.update(producer='indexed_create.prepare_guest',consumer='qemu_indexed_create',
             fixture=image.name,fixture_sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
             geometry=dict(logical=512,physical=4096,filesystem_block=4096))
@@ -97,7 +154,30 @@ def prepare_guest(value):
 def guest_payload(name):
     return ('Native indexed create: '+name+'\n').encode('utf-8')
 
+def guest_default_acl(value, phase):
+    parent = Path(value)/ACL_DIRECTORY
+    if sorted(p.name for p in parent.iterdir()) != [ACL_READABLE]:
+        raise ValueError('Default-ACL fixture namespace differs before refusal checks')
+    if (parent/ACL_READABLE).read_bytes() != ACL_PAYLOAD:
+        raise ValueError('Default-ACL fixture ordinary native read failed')
+    errors = {}
+    for name,is_directory in (('must-refuse-file.txt',False),('must-refuse-directory',True)):
+        try:
+            if is_directory: (parent/name).mkdir()
+            else:
+                with (parent/name).open('xb'): pass
+        except OSError as error:
+            if error.winerror != 50: raise
+            errors[name] = error.winerror
+        else: raise ValueError('Default-ACL namespace creation was accepted')
+    if sorted(p.name for p in parent.iterdir()) != [ACL_READABLE] or (parent/ACL_READABLE).read_bytes() != ACL_PAYLOAD:
+        raise ValueError('Default-ACL refusal changed existing namespace/data')
+    print('DEFAULT_ACL_NATIVE_REFUSAL_ACK '+json.dumps(dict(phase=phase,read=True,enumeration=True,
+        file_create_error=errors['must-refuse-file.txt'],mkdir_error=errors['must-refuse-directory'])),flush=True)
+
+
 def guest(value,phase='Initial'):
+    guest_default_acl(value,phase)
     directory_path = Path(value)/'indexed'
     if phase == 'Initial':
         if sorted(p.name for p in directory_path.iterdir()) != sorted(NAMES):
@@ -168,6 +248,13 @@ def verify_guest(value):
         command('mount','-t','ext4','-o','loop,rw,nodev,nosuid,noexec',image,mount)
         try:
             directory_path = mount/'indexed'
+            acl_parent = mount/ACL_DIRECTORY
+            expected_acl = manifest['default_acl']
+            if (os.getxattr(acl_parent,'system.posix_acl_default').hex() != expected_acl['linux_xattr_hex'] or
+                'system.posix_acl_access' in os.listxattr(acl_parent) or
+                sorted(p.name for p in acl_parent.iterdir()) != [ACL_READABLE] or
+                (acl_parent/ACL_READABLE).read_bytes() != ACL_PAYLOAD):
+                raise ValueError('Linux default ACL, refused namespace or existing data changed')
             if sorted(p.name for p in directory_path.iterdir()) != sorted(NAMES+CREATED):
                 raise ValueError('Linux indexed native names differ')
             for name in NAMES:
@@ -183,7 +270,9 @@ def verify_guest(value):
         after = command('e2fsck','-fn',image)
     (folder/'linux-results.json').write_text(json.dumps(dict(passed=True,e2fsck_before_linux=before,
         e2fsck_after_linux=after,exact_lookups=len(NAMES+CREATED),native_uid_gid_mode_links='passed',
-        linux_write='passed',fixture_sha256=manifest['fixture_sha256']),indent=2))
+        linux_write='passed',default_acl_preserved=True,default_acl_access_acl_absent=True,
+        default_acl_refused_names_absent=True,default_acl_existing_data_preserved=True,
+        fixture_sha256=manifest['fixture_sha256']),indent=2))
 
 def crc32c(data, seed=0xffffffff):
     from check_lab_super_trace import CRC_TABLE

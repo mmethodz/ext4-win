@@ -32,7 +32,7 @@ class Counts(C.Structure):
 
 
 class Inode(C.Structure):
-    _fields_ = [(name, U32) for name in ('uid', 'gid', 'mode', 'needs_acl', 'generation', 'private_preserved')] + [('size', U64)]
+    _fields_ = [(name, U32) for name in ('uid', 'gid', 'mode', 'needs_acl', 'has_default_acl', 'generation', 'private_preserved')] + [('size', U64)]
 
 
 class InodeStats(C.Structure):
@@ -337,6 +337,23 @@ class InodeTests(unittest.TestCase):
             self.assertEqual(node.needs_acl, 1)
             self.assertFalse(DLL.TestMode(1000, 1000, node.uid, node.gid, node.mode, node.needs_acl, 4))
 
+    def test_default_acl_flag_is_separate_and_invalidated_with_metadata(self):
+        DLL.TestInodeAction(0,1)
+        raw(mode=0o40755,acl=3)
+        DLL.TestInodeAction(0,2)
+        for _ in range(2):
+            ok,node=read()
+            self.assertTrue(ok)
+            self.assertEqual((node.needs_acl,node.has_default_acl),(0,1))
+            self.assertTrue(DLL.TestMode(1000,1000,node.uid,node.gid,node.mode,node.needs_acl,5))
+        DLL.TestInodeAction(0,1)
+        raw(mode=0o40755,acl=0)
+        DLL.TestInodeAction(0,2)
+        for _ in range(2):
+            ok,node=read()
+            self.assertTrue(ok)
+            self.assertEqual((node.needs_acl,node.has_default_acl),(0,0))
+
     def test_mutation_and_inode_reuse_cannot_stale_grant(self):
         self.assertTrue(read()[0])
         DLL.TestInodeAction(0, 1)
@@ -522,8 +539,10 @@ def benchmark():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--no-build', action='store_true')
+    parser.add_argument('--output',type=Path,default=ROOT/'build/open-cache-tests')
+    parser.add_argument('--no-benchmark',action='store_true')
     args = parser.parse_args()
-    DLL = C.WinDLL(str(ROOT / 'build/open-cache-tests/open-cache-checks.dll' if args.no_build else build_host()))
+    DLL = C.WinDLL(str(args.output/'open-cache-checks.dll' if args.no_build else build_host(args.output)))
     for name in ('TestResetCacheCounts', 'Ext2DestroyUserMap', 'Ext4InvalidateIdentityCache', 'TestFailNextSave'):
         prototype(name, None)
     prototype('TestCacheInitialize', I32)
@@ -555,7 +574,7 @@ if __name__ == '__main__':
               'skipped': [(str(test), reason) for test, reason in result.skipped],
               'host': {'platform': platform.platform(), 'python': platform.python_version(),
                        'perf_counter_resolution_seconds': time.get_clock_info('perf_counter').resolution}}
-    if result.wasSuccessful():
+    if result.wasSuccessful() and not args.no_benchmark:
         report['benchmarks'] = benchmark()
-    (ROOT / 'build/open-cache-tests/report.json').write_text(json.dumps(report, indent=2))
+    (args.output/'report.json').write_text(json.dumps(report, indent=2))
     raise SystemExit(0 if result.wasSuccessful() else 1)

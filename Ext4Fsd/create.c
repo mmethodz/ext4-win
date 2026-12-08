@@ -1320,6 +1320,14 @@ Dissecting:
                     __leave;
                 }
 
+                /* This branch actually creates a missing inode. Default ACLs
+                 * do not restrict traversal or opening/overwriting an existing
+                 * child, but a new child must inherit them even for root. */
+                if (ParentFcb->Inode->i_has_default_acl) {
+                    Status = STATUS_NOT_SUPPORTED;
+                    __leave;
+                }
+
                 if (Vcb->VolumeTx) {
                     ULONG uid = 0, gid = 0;
                     if (CreateDisposition == FILE_SUPERSEDE || ParentFcb->Inode->i_needs_acl ||

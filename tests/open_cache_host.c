@@ -272,8 +272,8 @@ ULONGLONG TestPoolLastFlags(VOID) { return LastPoolFlags; }
 #define ExReleasePushLockExclusive(lock) ReleaseSRWLockExclusive(lock)
 #include "../Ext4Fsd/inode_cache.c"
 #include "needs_acl.inc"
-static BOOLEAN HostNeedsAcl(struct ext4_inode *raw, ULONG bytes)
-{ COUNT(AclScans); return Ext2NeedsAcl(raw, bytes); }
+static BOOLEAN HostNeedsAcl(struct ext4_inode *raw, ULONG bytes, PBOOLEAN hasDefaultAcl)
+{ COUNT(AclScans); return Ext2NeedsAcl(raw, bytes, hasDefaultAcl); }
 static BOOLEAN HostInodeLba(PEXT2_VCB vcb, ULONG ino, PLONGLONG offset)
 { UNREFERENCED_PARAMETER(vcb); *offset = ino; return ino > 0 && ino < 1024; }
 static BOOLEAN HostLoadInodeBuffer(PEXT2_IRP_CONTEXT context, PEXT2_VCB vcb,
@@ -294,7 +294,7 @@ static int HostVerifyInode(struct inode *node, struct ext4_inode *raw, struct ex
 #define Ext2LoadInode BaselineLoadInode
 #define Ext4GetCachedInode(vcb, inode) FALSE
 #define Ext4InodeCacheReadEpoch(vcb) 0
-#define Ext4CacheVerifiedInode(vcb, ino, raw, acl, epoch) ((void)0)
+#define Ext4CacheVerifiedInode(vcb, ino, raw, acl, defaultAcl, epoch) ((void)0)
 #include "inode_loader.inc"
 #undef Ext2LoadInode
 #undef Ext4GetCachedInode
@@ -332,16 +332,30 @@ VOID TestInodeRaw(ULONG volume, ULONG ino, ULONG uid, ULONG gid, USHORT mode,
     raw->i_generation = generation; raw->i_size_lo = (ULONG)size; raw->i_size_high = (ULONG)(size >> 32);
     if (Volumes[volume].InodeSize >= 160) raw->i_extra_isize = 32;
     if (acl == 1) raw->i_file_acl_lo = 8192;
-    if (acl == 2 && Volumes[volume].InodeSize >= 180) {
+    if ((acl == 2 || acl == 3) && Volumes[volume].InodeSize >= 180) {
         *(ULONG *)((UCHAR *)raw + 160) = EXT4_XATTR_MAGIC;
-        ((struct ext4_xattr_entry *)((UCHAR *)raw + 164))->e_name_index = EXT4_XATTR_INDEX_POSIX_ACL_ACCESS;
+        ((struct ext4_xattr_entry *)((UCHAR *)raw + 164))->e_name_index = acl == 2 ?
+            EXT4_XATTR_INDEX_POSIX_ACL_ACCESS : EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT;
     }
     node.i_ino = ino; node.i_sb = &Volumes[volume].sb; node.i_generation = generation;
     ext4_inode_csum_set(&node, raw, &unused);
     if (corrupt) raw->i_checksum_lo ^= 1;
 }
+
+BOOLEAN TestInodeImport(ULONG volume, ULONG ino, const EXT2_SUPER_BLOCK *super,
+    const UCHAR *raw, ULONG bytes)
+{
+    if (volume >= 2 || !ino || ino >= 1024 || !super || !raw ||
+        bytes != Volumes[volume].InodeSize || bytes > 4096 || super->s_log_block_size > 2)
+        return FALSE;
+    Supers[volume] = *super;
+    Infos[volume].s_csum_seed = super->s_feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED ?
+        super->s_checksum_seed : crc32c(~0u, super->s_uuid, 16);
+    RtlCopyMemory(RawInodes[volume][ino], raw, bytes);
+    return TRUE;
+}
 typedef struct {
-    ULONG Uid, Gid, Mode, NeedsAcl, Generation, PrivatePreserved;
+    ULONG Uid, Gid, Mode, NeedsAcl, HasDefaultAcl, Generation, PrivatePreserved;
     ULONGLONG Size;
 } HOST_INODE;
 BOOLEAN TestInodeRead(ULONG volume, ULONG ino, ULONG baseline, HOST_INODE *out)
@@ -352,6 +366,7 @@ BOOLEAN TestInodeRead(ULONG volume, ULONG ino, ULONG baseline, HOST_INODE *out)
     ok = baseline ? BaselineLoadInode(&Volumes[volume], &node) : Ext2LoadInode(&Volumes[volume], &node);
     out->Uid = node.i_uid; out->Gid = node.i_gid; out->Mode = node.i_mode;
     out->NeedsAcl = node.i_needs_acl; out->Generation = node.i_generation;
+    out->HasDefaultAcl = node.i_has_default_acl;
     out->PrivatePreserved = node.i_priv == out && node.i_sb == &Volumes[volume].sb;
     out->Size = node.i_size;
     return ok;
@@ -374,7 +389,7 @@ VOID TestInodeFlags(ULONG volume, ULONG blocked)
 }
 ULONGLONG TestInodeEpoch(ULONG volume) { return Ext4InodeCacheReadEpoch(&Volumes[volume]); }
 VOID TestInodeStore(ULONG volume, ULONG ino, ULONGLONG epoch, ULONG acl)
-{ Ext4CacheVerifiedInode(&Volumes[volume], ino, RawInodes[volume][ino], !!acl, epoch); }
+{ Ext4CacheVerifiedInode(&Volumes[volume], ino, RawInodes[volume][ino], !!acl, FALSE, epoch); }
 VOID TestInodeStats(ULONG volume, EXT4_INODE_CACHE_STATS *stats)
 { Ext4QueryInodeCacheStats(volume == MAXULONG ? NULL : &Volumes[volume], stats); }
 BOOLEAN TestInodeCached(ULONG volume, ULONG ino)

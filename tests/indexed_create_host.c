@@ -11,6 +11,8 @@
 #include "ext4write_cache.h"
 #include "ext4open.h"
 #include "ext4lookup.h"
+#include "linux/ext4_xattr.h"
+#include "needs_acl.inc"
 __declspec(dllimport) PVOID WINAPI GetProcessHeap(VOID);
 __declspec(dllimport) PVOID WINAPI HeapAlloc(PVOID, DWORD, SIZE_T);
 __declspec(dllimport) BOOL WINAPI HeapFree(PVOID, DWORD, PVOID);
@@ -178,6 +180,7 @@ NTSTATUS TestIndexedCreate(PUCHAR Image, ULONGLONG Size, ULONG Directory,
         vcb->SuperBlock->s_checksum_seed : crc32c(~0u, vcb->SuperBlock->s_uuid, 16);
     if (!Ext2GetInodeLba(vcb, Directory, &offset)) goto done;
     node.i_ino = Directory; node.i_sb = &vcb->sb; Ext2DecodeInode(&node, (struct ext4_inode *)(cache + offset));
+    node.i_needs_acl = Ext2NeedsAcl((struct ext4_inode *)(cache + offset), vcb->InodeSize, &node.i_has_default_acl);
     if (!ext4_inode_csum_verify(&node, (struct ext4_inode *)(cache + offset), &unused)) goto done;
     if (!Ext2GetInodeLba(vcb, vcb->SuperBlock->s_journal_inum, &offset)) goto done;
     journalNode.i_sb = &vcb->sb; Ext2DecodeInode(&journalNode, (struct ext4_inode *)(cache + offset));

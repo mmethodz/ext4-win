@@ -10,7 +10,8 @@ typedef struct _EXT4_INODE_CACHE_ENTRY {
     ULONGLONG Epoch;
     ULONG Number;
     BOOLEAN NeedsAcl;
-    UCHAR Padding[3];
+    BOOLEAN HasDefaultAcl;
+    UCHAR Padding[2];
     UCHAR Image[1];
 } EXT4_INODE_CACHE_ENTRY;
 
@@ -91,6 +92,7 @@ BOOLEAN Ext4GetCachedInode(PEXT2_VCB Vcb, struct inode *Inode)
          * caches, superblock pointers or reference/lock state among aliases. */
         Ext2DecodeInode(Inode, (struct ext4_inode *)entry->Image);
         Inode->i_needs_acl = entry->NeedsAcl;
+        Inode->i_has_default_acl = entry->HasDefaultAcl;
         found = TRUE;
         InterlockedIncrement64(&cache->Hits);
     } else InterlockedIncrement64(&cache->Misses);
@@ -113,7 +115,7 @@ ULONGLONG Ext4InodeCacheReadEpoch(PEXT2_VCB Vcb)
 }
 
 VOID Ext4CacheVerifiedInode(PEXT2_VCB Vcb, ULONG Number, const VOID *Raw,
-    BOOLEAN NeedsAcl, ULONGLONG Epoch)
+    BOOLEAN NeedsAcl, BOOLEAN HasDefaultAcl, ULONGLONG Epoch)
 {
     struct _EXT4_INODE_CACHE *cache = Vcb->InodeCache;
     EXT4_INODE_CACHE_ENTRY *entry;
@@ -124,6 +126,7 @@ VOID Ext4CacheVerifiedInode(PEXT2_VCB Vcb, ULONG Number, const VOID *Raw,
         entry = Entry(cache, Number);
         RtlCopyMemory(entry->Image, Raw, cache->InodeBytes);
         entry->Number = Number; entry->NeedsAcl = NeedsAcl; entry->Epoch = Epoch;
+        entry->HasDefaultAcl = HasDefaultAcl;
         ++cache->Stores;
     } else ++cache->RejectedStores;
     ExReleasePushLockExclusive(&cache->Lock);

@@ -116,6 +116,10 @@ BOOLEAN Ext2ReaderAllowed(PEXT2_IRP_CONTEXT context, struct inode *inode, ULONG 
     if (context->ReaderIds.Uid != EXT4CTL_NO_ID) {
         if (context->ReaderIds.Uid == inode->i_uid) bits >>= 6;
         else if (context->ReaderIds.Gid == inode->i_gid) bits >>= 3;
+        /* The mapping does not contain Linux supplementary groups. Membership
+         * could select a more restrictive group class instead of other, so an
+         * unknown non-owner group match must satisfy both possible classes. */
+        else bits &= bits >> 3;
     }
     return (bits & required) == required;
 }

@@ -30,11 +30,15 @@ An elevated administrator or LocalSystem uses the root role, so new files normal
 
 | Windows caller | Access on the read-only volume |
 |---|---|
-| Ordinary process of a mapped user | Owner, primary group, or other mode bits, in Linux precedence order. A mapped user can read their own mode-0600 file and search their own mode-0700 directory. |
+| Ordinary process of a mapped user | Owner bits first, then a matching primary group. Otherwise each requested bit must be present in both group and other, because Linux supplementary membership is unknown. A mapped user can read their own mode-0600 file and search their own mode-0700 directory. |
 | Ordinary authenticated user without a mapping | Other mode bits. |
 | Elevated administrator or LocalSystem | Root read access, including private directories. Ordinary applications of a split-token administrator use the account mapping. |
 
 Listing a directory requires read and search permission. Opening a known descendant requires search permission on each traversed directory. Ordinary file writes check the mapped UID and primary GID against owner, group or other mode bits. Writable operations have additional inode, link and directory-layout checks. Restricted Windows tokens are denied. Supplementary groups and POSIX ACL evaluation remain pending.
+
+Without supplementary-group information, falling straight through to other bits could bypass a restrictive Linux group. For example, a mapping of UID/GID `1000:100` cannot read a file owned by `3000:2000` with mode `0004`: Linux would deny a member of group `2000`, even though other has read permission. Mode `0044` allows this read because both possible classes permit it. This conservative fallback can refuse some access Linux would grant to a known nonmember. Explicit supplementary-group configuration is not implemented. Owner matches, known primary-group matches, unmapped other-only access and the elevated root role retain their existing rules.
+
+Ordinary opens refuse an existing POSIX access ACL rather than treating its group-mode mask as a permission grant. External xattrs remain conservatively unsupported for ordinary access. An inline directory default ACL has a separate creation restriction: mode-authorized reads, listing and traversal remain available, but creating any new child file or directory is refused, including for elevated administrators. Existing children keep their own access rules. Linux normally derives a new child's ACL and mode from that default ACL; inheritance must be implemented before these creates can succeed safely. [Linux ext4 ACL initialization](https://github.com/torvalds/linux/blob/v6.18/fs/ext4/acl.c#L264-L287)
 
 `volumes list` shows disk and partition numbers, ext4 UUID, block size and mount mode for mounted filesystems. It also lists Linux-data partitions from Windows' partition tables, including their GPT partition GUIDs. A partition type alone cannot distinguish ext4 from another Linux filesystem.
 
@@ -53,7 +57,7 @@ Omit `--permanent` for a temporary writable letter. Writable enrollment stores t
 
 Writable admission also requires verified logical and physical sector geometry and partition alignment. For a filesystem with `metadata_csum`, the reported atomic write unit must contain the entire 1 KiB primary superblock. The storage adapter preserves neighboring bytes when it writes a full physical sector. Checksummed volumes on 512n media fail writable admission. A connected device's reported geometry and flush behavior remain part of the durability contract.
 
-An existing filesystem with `metadata_csum` is eligible only for read-only access when its device reports 512 logical and 512 physical bytes per sector. The native formatter can create a new journaled filesystem without metadata checksums on an eligible 512n partition. Formatting erases the files on that partition.
+For existing filesystems with legacy `gdt_csum` group descriptors, the writer preserves their CRC16 checksums on supported layouts. The native formatter can also create a new journaled filesystem without metadata checksums on an eligible 512n partition. Formatting erases the files on that partition. [Legacy group checksum support](docs/legacy-gdt-csum.md)
 
 A separate research build can open one explicitly identified disposable 512n filesystem and write supported checksummed superblock updates in a single sector. It also preflights a dirty journal without home writes and permits replay only when every effective primary-superblock image fits its strict field and frozen-sector restrictions. It uses noncanonical padding in the mount-path field. The standard package keeps the read-only policy for checksummed 512n volumes. [Checksummed ext4 on 512-byte sectors](docs/checksummed-512n.md)
 

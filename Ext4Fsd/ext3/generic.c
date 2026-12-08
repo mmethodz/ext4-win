@@ -449,12 +449,15 @@ Ext2GetInodeLba (
     return TRUE;
 }
 
-/* An access ACL changes the meaning of the group mode bits. Remember the
- * exception once per inode load. Ordinary opens require no xattr I/O. */
-static BOOLEAN Ext2NeedsAcl(struct ext4_inode *raw, ULONG bytes)
+/* Access ACLs change permission checks; directory default ACLs instead require
+ * inheritance when creating a child. Keep these facts separate so default-only
+ * directories remain readable/searchable without silently losing inheritance. */
+static BOOLEAN Ext2NeedsAcl(struct ext4_inode *raw, ULONG bytes, PBOOLEAN hasDefaultAcl)
 {
     const UCHAR *p = (const UCHAR *)raw;
     ULONG start, size;
+    BOOLEAN needsAcl = FALSE;
+    *hasDefaultAcl = FALSE;
     if (raw->i_file_acl_lo || raw->osd2.linux2.l_i_file_acl_high) return TRUE;
     if (bytes == EXT4_GOOD_OLD_INODE_SIZE || !raw->i_extra_isize) return FALSE;
     start = EXT4_GOOD_OLD_INODE_SIZE + raw->i_extra_isize;
@@ -465,9 +468,13 @@ static BOOLEAN Ext2NeedsAcl(struct ext4_inode *raw, ULONG bytes)
     start += sizeof(ULONG);
     while (bytes - start >= sizeof(ULONG)) {
         const struct ext4_xattr_entry *entry = (const struct ext4_xattr_entry *)(p + start);
-        if (*(UNALIGNED ULONG *)entry == 0) return FALSE;
-        if (bytes - start < sizeof(*entry) || entry->e_name_index == EXT4_XATTR_INDEX_POSIX_ACL_ACCESS)
-            return TRUE;
+        if (*(UNALIGNED ULONG *)entry == 0) return needsAcl;
+        if (bytes - start < sizeof(*entry)) return TRUE;
+        if (entry->e_name_index == EXT4_XATTR_INDEX_POSIX_ACL_ACCESS) needsAcl = TRUE;
+        if (entry->e_name_index == EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT) {
+            *hasDefaultAcl = TRUE;
+            if (!S_ISDIR(raw->i_mode)) needsAcl = TRUE;
+        }
         size = (ULONG)EXT4_XATTR_LEN(entry->e_name_len);
         if (size > bytes - start) return TRUE;
         start += size;
@@ -508,14 +515,15 @@ Ext2LoadInode (IN PEXT2_VCB Vcb,
         return FALSE;
     }
     Ext2DecodeInode(Inode, ext4i);
-    Inode->i_needs_acl = Ext2NeedsAcl(ext4i, Vcb->InodeSize);
+    Inode->i_needs_acl = Ext2NeedsAcl(ext4i, Vcb->InodeSize, &Inode->i_has_default_acl);
 
     if (!ext4_inode_csum_verify(Inode, ext4i, &unused)) {
         Ext2DestroyInode(Vcb, ext4i);
         return FALSE;
     }
 
-    Ext4CacheVerifiedInode(Vcb, (ULONG)Inode->i_ino, ext4i, Inode->i_needs_acl, cacheEpoch);
+    Ext4CacheVerifiedInode(Vcb, (ULONG)Inode->i_ino, ext4i, Inode->i_needs_acl,
+        Inode->i_has_default_acl, cacheEpoch);
 
     Ext2DestroyInode(Vcb, ext4i);
 

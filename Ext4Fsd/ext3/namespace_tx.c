@@ -222,7 +222,8 @@ static NTSTATUS CreateNode(PEXT2_VCB Vcb, PEXT2_FCB Parent,
     if (!Vcb || !Parent || !Name || !Name->Buffer || !Vcb->VolumeTx ||
         !IsDirectory(Parent) || (Parent->Inode->i_flags != EXT4_EXTENTS_FL &&
          (directory || Parent->Inode->i_flags != (EXT4_EXTENTS_FL | EXT4_INDEX_FL))) ||
-        Parent->Inode->i_needs_acl || Parent->Inode->i_file_acl || Parent->Inode->i_size <= 0 ||
+        Parent->Inode->i_needs_acl || Parent->Inode->i_has_default_acl ||
+        Parent->Inode->i_file_acl || Parent->Inode->i_size <= 0 ||
         Parent->Inode->i_size % Vcb->BlockSize)
         return STATUS_NOT_SUPPORTED;
     if (Parent->Inode->i_ino != EXT2_ROOT_INO &&
