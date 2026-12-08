@@ -102,6 +102,7 @@ class Harness:
                       'HostDirectoryBlocks': ([C.c_uint32, C.c_uint64], None),
                       'HostDirectoryChecksums': ([C.c_uint32], None),
                       'HostDirectoryIndex': ([C.c_ubyte, C.c_ubyte, C.c_int], None),
+                      'HostDirectoryDxChange': ([], None),
                       'HostDirectoryReadFault': ([C.c_uint32, C.c_uint32], None),
                       'HostDirectoryFailInode': ([C.c_uint32], None),
                       'HostDirectoryFillBegin': ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_ubyte], None),
@@ -113,7 +114,7 @@ class Harness:
             getattr(dll, name).argtypes = args
             getattr(dll, name).restype = ret
         for suffix in ('Position', 'Information', 'Fetches', 'FetchBytes', 'InodeLoads', 'Lookups', 'Allocations', 'Decodes',
-                       'DxCalls', 'InodeFlags'):
+                       'DxCalls', 'DxReleases', 'DxRefills', 'InodeFlags'):
             fn = getattr(dll, 'HostDirectory' + suffix)
             fn.argtypes = []
             fn.restype = C.c_uint64 if suffix in ('Position', 'Information') else C.c_uint32
@@ -392,6 +393,33 @@ def main():
         dll.HostDirectoryIndex(1, 1, 0)
         assert unpack(h.query()[1])[0]['name'] == 'indexed'
         assert dll.HostDirectoryDxCalls() == 1 and dll.HostDirectoryFetches() == 0
+        # A too-small first buffer leaves the cookie at zero with cached htree
+        # names. Restart must release that state even though the cookie did not
+        # change, then refill from the current namespace. Plain continuation and
+        # explicit-index precedence must retain their former behavior.
+        h.reset(image, entries)
+        dll.HostDirectoryIndex(1, 1, 0)
+        assert h.query(length=60)[0] == OVERFLOW and h.position() == 0
+        assert dll.HostDirectoryDxRefills() == 1
+        dll.HostDirectoryDxChange()
+        assert unpack(h.query()[1])[0]['name'] == 'indexed'
+        assert dll.HostDirectoryDxReleases() == 0 and dll.HostDirectoryDxRefills() == 1
+        assert unpack(h.query(flags=RESTART)[1])[0]['name'] == 'changed'
+        assert dll.HostDirectoryDxReleases() == 1 and dll.HostDirectoryDxRefills() == 2
+        # This path starts and ends at zero: no position-change heuristic can
+        # substitute for releasing the cached tree on the explicit restart.
+        h.reset(image, entries)
+        dll.HostDirectoryIndex(1, 1, 0)
+        assert h.query(length=60)[0] == OVERFLOW and h.position() == 0
+        dll.HostDirectoryDxChange()
+        assert unpack(h.query(flags=RESTART)[1])[0]['name'] == 'changed'
+        assert dll.HostDirectoryDxReleases() == 1 and dll.HostDirectoryDxRefills() == 2
+        h.reset(image, entries)
+        dll.HostDirectoryIndex(1, 1, 0)
+        assert h.query(length=60)[0] == OVERFLOW
+        dll.HostDirectoryDxChange()
+        assert unpack(h.query(flags=RESTART | INDEX, index=0)[1])[0]['name'] == 'indexed'
+        assert dll.HostDirectoryDxReleases() == 0
         h.reset(image, entries)
         dll.HostDirectoryIndex(1, 1, -4094)  # ERR_BAD_DX_DIR, no linear fallback.
         assert h.query()[0] == CORRUPT
@@ -414,6 +442,8 @@ def main():
                       common_fill_name_decodes=600, names_only_inode_loads_and_lookups=0,
                       root_dot_and_empty_root_behavior=True,
                       nonindexed_dir_index_feature_uses_linear=True, indexed_routing_and_bad_index_refusal=True,
+                      explicit_indexed_restart_releases_cached_names_at_zero_cookie=True,
+                      indexed_continuation_and_explicit_index_precedence_preserved=True,
                       independently_generated_valid_metadata_csum_leaves=True,
                       checksum_leaf_rejections=checksum_rejections + ['partial leaf', 'short transfer'],
                       invalid_records_refused=invalid + ['unaligned position'], read_faults_refused=True,

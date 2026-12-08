@@ -38,9 +38,22 @@ static BOOLEAN Ext4WritableFormat(const EXT2_SUPER_BLOCK *sb)
         EXT4_FEATURE_INCOMPAT_64BIT | EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
     const ULONG readOnlyCompatible = EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_LARGE_FILE |
         EXT4_FEATURE_RO_COMPAT_HUGE_FILE | EXT4_FEATURE_RO_COMPAT_DIR_NLINK |
-        EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
+        EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM |
+        EXT4_FEATURE_RO_COMPAT_GDT_CSUM;
     return (sb->s_feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL) &&
            (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) &&
+           /* These are alternative descriptor checksum formats. A stored
+            * metadata seed is defined only with metadata_csum. */
+           (sb->s_feature_ro_compat & (EXT4_FEATURE_RO_COMPAT_GDT_CSUM |
+               EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)) !=
+               (EXT4_FEATURE_RO_COMPAT_GDT_CSUM | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) &&
+           (!(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED) ||
+               (sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)) &&
+           /* Native legacy-checksum mutations cover the standard 32/64-byte
+            * descriptors. Leave larger descriptor formats read-only. */
+           (!(sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_GDT_CSUM) ||
+               !(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) ||
+               sb->s_desc_size == EXT4_MIN_DESC_SIZE_64BIT) &&
            !(sb->s_feature_compat & ~compatible) &&
            !(sb->s_feature_incompat & ~incompatible) &&
            !(sb->s_feature_ro_compat & ~readOnlyCompatible);

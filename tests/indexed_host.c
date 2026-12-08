@@ -13,6 +13,7 @@ static ULONG diskBlock;
 /* Unreferenced xattr checksum routines in the common checksum object. */
 void unlock_buffer(struct buffer_head *Buffer) { UNREFERENCED_PARAMETER(Buffer); }
 void __lock_buffer(struct buffer_head *Buffer) { UNREFERENCED_PARAMETER(Buffer); }
+VOID Ext4InvalidateIdentityCache(VOID) { }
 PVOID Ext2AllocatePool(POOL_TYPE Type, SIZE_T Bytes, ULONG Tag)
 { UNREFERENCED_PARAMETER(Type); UNREFERENCED_PARAMETER(Tag); return HeapAlloc(GetProcessHeap(), 8, Bytes); }
 VOID Ext2FreePool(PVOID P, ULONG Tag)

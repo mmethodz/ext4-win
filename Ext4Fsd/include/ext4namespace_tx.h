@@ -3,7 +3,8 @@
 
 /* Caller holds Vcb->MainResource and Parent->MainResource exclusively and
  * authorizes write/search in Parent. This operation creates an empty regular
- * file in existing space in an unindexed leaf-extent directory. */
+ * file in a supported leaf-extent directory. Indexed creation requires existing
+ * space in the validated depth-zero htree's routed leaf; it never splits. */
 NTSTATUS Ext4CreateRegularTx(PEXT2_VCB Vcb, PEXT2_FCB Parent,
     const UNICODE_STRING *Name, ULONG Uid, ULONG Gid);
 NTSTATUS Ext4CreateDirectoryTx(PEXT2_VCB Vcb, PEXT2_FCB Parent,

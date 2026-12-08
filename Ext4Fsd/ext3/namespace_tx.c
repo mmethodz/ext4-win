@@ -6,6 +6,7 @@
 #include "ext4growth_tx.h"
 #include "ext4open.h"
 #include "ext4write_cache.h"
+#include "ext4indexed_dir.h"
 
 static NTSTATUS GrowDirectory(PEXT2_VCB Vcb, EXT4_META_TX *Transaction,
     struct inode *Candidate, ULONGLONG *Home)
@@ -129,11 +130,18 @@ static NTSTATUS AllocateInode(PEXT2_VCB Vcb, EXT4_META_TX *tx, ULONG hint, BOOLE
         struct buffer_head *reference = NULL, bitmap = {0};
         PUCHAR descriptor, bits, superImage;
         PEXT2_SUPER_BLOCK super;
-        ULONG slot, initialized;
+        ULONG slot, initialized, actualFree = 0;
         ULONGLONG home;
         group = (hint + scan) % Vcb->sbi.s_groups_count;
         originalDesc = ext4_get_group_desc(&Vcb->sb, group, &reference);
         if (!originalDesc || !reference) return STATUS_DISK_CORRUPT_ERROR;
+        if (!ext4_group_desc_csum_verify(&Vcb->sb, group, originalDesc) ||
+            ext4_free_inodes_count(&Vcb->sb, originalDesc) > perGroup ||
+            (ext4_has_group_desc_csum(&Vcb->sb) &&
+             ext4_itable_unused_count(&Vcb->sb, originalDesc) > ext4_free_inodes_count(&Vcb->sb, originalDesc))) {
+            brelse(reference);
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
         if (!ext4_free_inodes_count(&Vcb->sb, originalDesc) ||
             (originalDesc->bg_flags & (EXT4_BG_INODE_UNINIT | EXT4_BG_BLOCK_UNINIT))) {
             brelse(reference);
@@ -152,6 +160,18 @@ static NTSTATUS AllocateInode(PEXT2_VCB Vcb, EXT4_META_TX *tx, ULONG hint, BOOLE
         bitmap.b_data = (PCHAR)bits;
         if (!ext4_inode_bitmap_csum_verify(&Vcb->sb, group, gd, &bitmap, perGroup / 8))
             return STATUS_DISK_CORRUPT_ERROR;
+        /* GDT_CSUM authenticates the descriptor, not the bitmap. Check its
+         * population against the protected counter before changing either. */
+        if (ext4_has_feature_gdt_csum(&Vcb->sb) && !ext4_has_metadata_csum(&Vcb->sb)) {
+            for (bit = 0; bit < perGroup / 8; ++bit) {
+                UCHAR used = bits[bit];
+                used = (UCHAR)(used - ((used >> 1) & 0x55));
+                used = (UCHAR)((used & 0x33) + ((used >> 2) & 0x33));
+                actualFree += 8 - ((used + (used >> 4)) & 0x0f);
+            }
+            if (actualFree != ext4_free_inodes_count(&Vcb->sb, gd))
+                return STATUS_DISK_CORRUPT_ERROR;
+        }
         for (bit = 0; bit < perGroup; ++bit) {
             ULONG candidate = group * perGroup + bit + 1;
             if (!Ext4UserInodeNumber(Vcb->SuperBlock, candidate))
@@ -193,14 +213,15 @@ static NTSTATUS CreateNode(PEXT2_VCB Vcb, PEXT2_FCB Parent,
     PUCHAR scratch = NULL, image, table;
     UCHAR name[255];
     ULONG bytes, i, blocks, position = MAXULONG, number, slot, seconds, extra;
-    BOOLEAN split = FALSE;
+    BOOLEAN split = FALSE, indexed;
     ULONGLONG selected = 0, home;
     LONGLONG inodeOffset;
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     struct ext4_inode *raw;
     EXT4_EXTENT_HEADER *extent;
     if (!Vcb || !Parent || !Name || !Name->Buffer || !Vcb->VolumeTx ||
-        !IsDirectory(Parent) || Parent->Inode->i_flags != EXT4_EXTENTS_FL ||
+        !IsDirectory(Parent) || (Parent->Inode->i_flags != EXT4_EXTENTS_FL &&
+         (directory || Parent->Inode->i_flags != (EXT4_EXTENTS_FL | EXT4_INDEX_FL))) ||
         Parent->Inode->i_needs_acl || Parent->Inode->i_file_acl || Parent->Inode->i_size <= 0 ||
         Parent->Inode->i_size % Vcb->BlockSize)
         return STATUS_NOT_SUPPORTED;
@@ -215,10 +236,14 @@ static NTSTATUS CreateNode(PEXT2_VCB Vcb, PEXT2_FCB Parent,
     if (!NT_SUCCESS(status)) return status;
     blocks = (ULONG)(Parent->Inode->i_size / Vcb->BlockSize);
     if (!blocks || blocks > 1024) return STATUS_NOT_SUPPORTED;
+    indexed = !!(Parent->Inode->i_flags & EXT4_INDEX_FL);
     __try {
         scratch = Ext2AllocatePool(NonPagedPool, Vcb->BlockSize, 'nT4E');
         if (!scratch) { status = STATUS_INSUFFICIENT_RESOURCES; __leave; }
-        for (i = 0; i < blocks; ++i) {
+        if (indexed) {
+            status = Ext4FindIndexedSlot(Vcb, Parent->Inode, name, bytes, &selected, &position, &split);
+            if (!NT_SUCCESS(status)) __leave;
+        } else for (i = 0; i < blocks; ++i) {
             ULONG found;
             BOOLEAN isSplit;
             status = Ext4DirectoryBlockHome(Parent->Inode, i, &home);
@@ -238,6 +263,7 @@ static NTSTATUS CreateNode(PEXT2_VCB Vcb, PEXT2_FCB Parent,
         if (!NT_SUCCESS(status)) __leave;
         candidate = *Parent->Inode;
         if (!selected) {
+            if (indexed) { status = STATUS_NOT_SUPPORTED; __leave; }
             status = GrowDirectory(Vcb, &tx, &candidate, &selected);
             if (!NT_SUCCESS(status)) __leave;
             position = 0;
@@ -334,8 +360,13 @@ static NTSTATUS CreateNode(PEXT2_VCB Vcb, PEXT2_FCB Parent,
             RtlCopyMemory(entry->name, name, bytes);
             ext4_dirent_csum_set(&candidate, (struct ext4_dir_entry *)image);
         }
+        status = Ext4ValidateDirectoryBlock(&candidate, image);
+        if (!NT_SUCCESS(status)) __leave;
         status = Ext4MetaTxCommit(&tx, NULL, 0);
         if (!NT_SUCCESS(status)) __leave;
+        /* Per-handle htree enumeration caches compare this volatile version.
+         * Publish it only after the namespace transaction is durable. */
+        ++candidate.i_version;
         *Parent->Inode = candidate;
         Parent->Mcb->LastWriteTime = Parent->Mcb->ChangeTime = now;
         Parent->Header.FileSize.QuadPart = candidate.i_size;

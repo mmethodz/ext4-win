@@ -2896,8 +2896,10 @@ int ext4_check_descriptors(struct super_block *sb)
         struct buffer_head *bh = NULL;
         struct ext4_group_desc *gdp = ext4_get_group_desc(sb, i, &bh);
 
-        if (!bh)
-            continue;
+        if (!bh || !gdp) {
+            if (bh) __brelse(bh);
+            return 0;
+        }
 
         if (i == sbi->s_groups_count - 1 || flexbg_flag)
             last_block = ext3_blocks_count(sbi->s_es) - 1;
@@ -2936,6 +2938,24 @@ int ext4_check_descriptors(struct super_block *sb)
                    "Checksum for group %u failed.\n", i);
             __brelse(bh);
             return 0;
+        }
+
+        /* Checksummed descriptors define the lazy inode-table high-water
+         * mark. Never let a valid CRC bless counts which could later make
+         * Linux's lazy initialization overwrite an allocated inode. */
+        if (ext4_has_group_desc_csum(sb)) {
+            ULONG freeInodes = ext4_free_inodes_count(sb, gdp);
+            ULONG unused = ext4_itable_unused_count(sb, gdp);
+            ULONGLONG groupFirst = (ULONGLONG)sbi->s_es->s_first_data_block +
+                (ULONGLONG)i * EXT4_BLOCKS_PER_GROUP(sb);
+            ULONGLONG groupBlocks = min((ULONGLONG)EXT4_BLOCKS_PER_GROUP(sb),
+                ext3_blocks_count(sbi->s_es) - groupFirst);
+            if (freeInodes > EXT3_INODES_PER_GROUP(sb) || unused > freeInodes ||
+                ext4_used_dirs_count(sb, gdp) > EXT3_INODES_PER_GROUP(sb) - freeInodes ||
+                ext4_free_blks_count(sb, gdp) > groupBlocks) {
+                __brelse(bh);
+                return 0;
+            }
         }
 
         if (!flexbg_flag)

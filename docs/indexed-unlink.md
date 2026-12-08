@@ -1,12 +1,39 @@
-# Indexed directory unlink
+# Bounded indexed directory creation and unlink
+
+Native regular-file creation can insert into an existing Linux htree leaf without changing the index. The driver validates the entire supported directory, computes the Linux name hash using the superblock seed and signedness, and selects the canonical routed leaf. That leaf must contain a free directory record or enough slack after an occupied record for the new UTF-8 name. The transaction updates the leaf and its checksum, allocates and encodes the new inode, updates allocation bitmaps and group/superblock counters, and updates the parent inode through the existing JBD2 coordinator. Root entries, hash boundaries, extents and directory size remain unchanged. The parent's enumeration version advances only after durable commit and cache publication follows the transaction.
+
+Both insertion and unlink accept a depth-zero htree with at most 128 directory blocks, an initialized inline extent map with at most four extents, and the exact `EXTENTS_FL | INDEX_FL` directory flags. They validate root format/count/limit/checksum, ordered hash boundaries, unique and complete leaf mappings, leaf checksums and record lengths. Insertion additionally verifies every occupied name's hash range and checks the whole directory for UTF-8 case-folded name collisions. Parent write/search permission and the existing inode, ACL/xattr and namespace restrictions still apply.
+
+Insertion supports root hash versions 0–2 (legacy, half-MD4 and TEA), including unsigned hashing selected by the superblock flag. Conflicting signedness flags and unknown versions refuse. If signedness is unspecified, a non-ASCII new or existing name refuses rather than guessing its Linux hash. Stored unsigned root versions 3–5 remain outside the reader and insertion path; unlink can retain those hash records without rewriting them, but that does not make them readable through the inherited enumeration engine.
+
+| Boundary | Result before inode allocation or transaction start |
+|---|---|
+| Canonical routed leaf has no suitable record, even if another leaf has room | `STATUS_NOT_SUPPORTED`; no split, redistribution or fallback leaf. |
+| Internal dx nodes, external extent trees, unsupported flags, ACL/xattr metadata or indexed directory creation | Refusal; no index flag is cleared. |
+| Invalid checksums, directory records, hash ranges or duplicate physical leaf mappings | `STATUS_DISK_CORRUPT_ERROR`. |
+| Existing exact or case-folded name collision | `STATUS_OBJECT_NAME_COLLISION`. |
+
+Leaf splitting, directory growth, rebalance, indexed rename and indexed directory removal remain unsupported. Resource or I/O errors during the subsequent journal transaction follow the common transaction failure and write-fencing rules; a failed I/O does not promise an unchanged disk. [Transaction ordering and cache publication](cache-and-permissions.md)
+
+Ordinary mapped callers supply their numeric UID and primary GID to creation, and the new regular inode has mode `0644` and one link. A setgid parent supplies its group instead. Elevated administrators and LocalSystem create as root; applications run normally use the configured SID-to-UID/GID mapping. Linux reads the standard inode ownership and mode directly and needs no Windows mapping database.
+
+## Insertion verification
+
+`tests/indexed_create.py` executes the production namespace transaction, metadata batching and JBD2 code through memory-backed Windows host adapters, then gives the resulting filesystems to stock Linux. Five Linux-created profiles cover 4 KiB half-MD4 with metadata checksums, 1 KiB TEA with checksum seeds, checksum-free legacy hashing, superblock-selected unsigned hashing, and legacy group-descriptor checksums.
+
+The `linux-create-v3` run completed 15 real creates across those profiles, including Unicode names. Linux performed 3,530 exact indexed lookups, checked UID/GID `1000:1000`, mode `0644` and link count one on every new file, wrote another file, and passed all ten strict `e2fsck -fn` checks before and after the Linux mount. The adapter also covered free records, exact slack and collision-continuation boundaries, and 53 refusal cases. Refusals checked byte preservation and absence of transaction/allocation activity. These are host-adapter and Linux interoperability results; mounted Windows and crash-injection proof for indexed insertion remain pending.
+
+```text
+Windows  python tests/indexed_create.py suite build/indexed-create-check/RUN-NAME
+```
+
+The suite requires the Windows build toolchain and its Linux e2fsprogs/mount environment. Reports remain under the selected new run directory; the suite removes its run-owned generated images after the final check, including failures. The completed evidence is in `build/indexed-create-check/linux-create-v3/{host-results,linux-results,image-cleanup}.json`.
+
+## Existing unlink path
 
 Native unlink can remove an existing single-link regular file from a Linux htree-indexed directory. The operation retains `INDEX_FL`, the dx root, all hash boundaries and leaf mappings. It clears the selected real leaf entry, regenerates its ext4 checksum and submits that after-image with the victim's inode/block allocation changes and parent inode through the existing JBD2 transaction coordinator. An empty leaf remains a valid indexed leaf; unlink does not need to collapse the index.
 
-This path accepts a depth-zero htree with at most 128 directory blocks, an initialized inline extent map with at most four extents, and the exact `EXTENTS_FL | INDEX_FL` directory flags. It checks root format/count/limit/checksum, ordered hash boundaries, unique and complete leaf mappings, every leaf's checksum and record lengths, and the target's name, inode number and regular-file type. Parent permission, sticky-bit, ACL and victim-link restrictions still apply. The private metadata batch is limited to 128 distinct blocks; an operation that exceeds that bound refuses before commit.
-
-Indexed create, leaf splitting, rebalance, rename and directory removal remain unsupported. Trees with internal dx nodes, directories with external extent trees, directories with ACL/xattr metadata and other unsupported flags also refuse. The mount remains useful for reads on supported ext4 volumes. No index flag is cleared as a fallback.
-
-The inherited indexed enumeration engine accepts stored hash versions 0–2. Stored unsigned versions 3–5 currently fail indexed enumeration rather than taking the old flag-clearing fallback. Extending those read layouts requires separate compatibility tests. The unlink validator can retain structurally supported hash records through version 5 without rewriting them; this does not imply enumeration support for those versions.
+Unlink also checks the target's name, inode number and regular-file type. Parent permission, sticky-bit, ACL and victim-link restrictions still apply. The private metadata batch is limited to 128 distinct blocks; an operation that exceeds that bound refuses before commit.
 
 The host test builds Linux fixtures using the ext4 kernel and `e2fsck -D`: 4 KiB blocks with metadata checksums, 1 KiB blocks with a checksum seed, and 4 KiB blocks without metadata checksums. Its memory-only native adapter calls the production indexed lookup and checksum routines. It removes one of two hardlinks and encodes the surviving inode link count to let stock e2fsck check the leaf update independently of allocation. This host test does not execute the kernel unlink transaction. It also checks refusal without mutation for unsupported tree depth/hash version, zero root entry count, invalid leaf record length and a mismatched victim inode.
 

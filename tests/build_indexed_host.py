@@ -5,6 +5,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import build
+from build_lookup_host import function
 
 def build_host():
     sdk, vc = build.windows_sdk(), build.msvc()
@@ -32,8 +33,12 @@ def build_host():
         bodies.append(source[start:end])
     subset = out/'directory_functions.c'
     subset.write_text('#include "ext2fs.h"\n' + '\n'.join(bodies))
+    hashes = (build.SOURCE/'ext3/htree.c').read_text()
+    prefix = hashes[:hashes.index('#endif /* EXT2_HTREE_INDEX */')+len('#endif /* EXT2_HTREE_INDEX */')]
+    hashes_source = out/'indexed_hash.c'
+    hashes_source.write_text(prefix+'\n'+function(hashes, 'int ext3_dirhash('))
     sources = [ROOT/'tests/indexed_host.c', build.SOURCE/'ext3/indexed_dir_tx.c',
-               subset, build.SOURCE/'ext3/unlink_tx.c',
+               subset, hashes_source, build.SOURCE/'ext3/unlink_tx.c',
                build.SOURCE/'ext4/ext4_csum.c', build.SOURCE/'ext4/super_csum.c',
                build.SOURCE/'ext4/inode_codec.c', build.SOURCE/'openpolicy.c']
     subprocess.run([compiler/'cl.exe', *flags, *[f'/I{p}' for p in inc], *sources], cwd=out, check=True)

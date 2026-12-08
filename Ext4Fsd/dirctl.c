@@ -792,6 +792,11 @@ Ext2QueryDirectory (IN PEXT2_IRP_CONTEXT IrpContext)
             Ccb->filp.f_pos = FileIndex;
         } else {
             if (RestartScan || FirstQuery) {
+                /* An explicit restart is a fresh enumeration even when the
+                 * previous query left its cookie at zero. The htree reader's
+                 * position comparison alone cannot discard that cached list. */
+                if (RestartScan && Ccb->filp.private_data)
+                    ext3_release_dir(Fcb->Inode, &Ccb->filp);
                 Ccb->filp.f_pos = FileIndex = 0;
             } else {
                 FileIndex = (ULONG)Ccb->filp.f_pos;

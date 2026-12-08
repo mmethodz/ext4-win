@@ -4,7 +4,7 @@ Signature   = "$Windows NT$"
 Class       = ExtendedFileSystem
 ClassGuid   = {19290421-C680-482C-9068-E87D5FE49CA4}
 Provider    = %Provider%
-DriverVer   = 12/01/2026,0.71.1.3
+DriverVer   = 12/08/2026,0.71.1.4
 CatalogFile = Ext2Fsd.cat
 PnpLockdown = 1
 

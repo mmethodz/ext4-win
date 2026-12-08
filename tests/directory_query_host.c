@@ -53,13 +53,26 @@ static struct inode Inodes[8192];
 static EXT2_FILLDIR_CONTEXT Fill;
 static ULONG DxCalls;
 static int DxResult;
+static ULONG DxReleases, DxRefills;
+static const char *DxName = "indexed";
 static ULONG FailedInode;
 void unlock_buffer(struct buffer_head *buffer) { }
 void __lock_buffer(struct buffer_head *buffer) { }
 static int HostDxRead(struct file *filp, filldir_t filldir, void *context) {
     ++DxCalls;
     if (DxResult) return DxResult;
-    if (!filldir(context, "indexed", 7, 0x12340000, 20, 1)) filp->f_pos = 0x12340001;
+    /* A minimal per-handle cached name models the lifetime which QueryDirectory
+     * must explicitly end on restart. Actual htree navigation remains separate. */
+    if (!filp->private_data) {
+        filp->private_data = (PVOID)DxName;
+        ++DxRefills;
+    }
+    if (!filldir(context, filp->private_data, (int)strlen(filp->private_data), 0x12340000, 20, 1))
+        filp->f_pos = 0x12340001;
+    return 0;
+}
+int ext3_release_dir(struct inode *inode, struct file *filp) {
+    if (filp->private_data) { ++DxReleases; filp->private_data = NULL; }
     return 0;
 }
 
@@ -117,7 +130,7 @@ __declspec(dllexport) VOID HostDirectoryReset(const UCHAR *image, ULONG bytes, U
     RtlZeroMemory(Inodes, sizeof(Inodes));
     Image = image; ImageBytes = bytes; Fetches = FetchBytes = ShortRead = FailRead = InodeLoads = 0;
     Lookups = Allocations = Decodes = 0;
-    DxCalls = 0; DxResult = 0;
+    DxCalls = DxReleases = DxRefills = 0; DxResult = 0; DxName = "indexed";
     FailedInode = 0;
     Super.s_inodes_count = 8191; Vcb.SuperBlock = &Super; Vcb.BlockSize = blockBytes;
     Vcb.sb.s_fs_info = &Vcb.sbi; Vcb.sbi.s_es = (struct ext4_super_block *)&Super;
@@ -174,6 +187,9 @@ __declspec(dllexport) ULONG HostDirectoryLookups(VOID) { return Lookups; }
 __declspec(dllexport) ULONG HostDirectoryAllocations(VOID) { return Allocations; }
 __declspec(dllexport) ULONG HostDirectoryDecodes(VOID) { return Decodes; }
 __declspec(dllexport) ULONG HostDirectoryDxCalls(VOID) { return DxCalls; }
+__declspec(dllexport) ULONG HostDirectoryDxReleases(VOID) { return DxReleases; }
+__declspec(dllexport) ULONG HostDirectoryDxRefills(VOID) { return DxRefills; }
+__declspec(dllexport) VOID HostDirectoryDxChange(VOID) { DxName = "changed"; }
 __declspec(dllexport) ULONG HostDirectoryInodeFlags(VOID) { return Mcb.Inode.i_flags; }
 __declspec(dllexport) VOID HostDirectoryFillBegin(PVOID buffer, ULONG bytes, ULONG informationClass, BOOLEAN single) {
     RtlZeroMemory(&Fill, sizeof(Fill)); RtlZeroMemory(buffer, bytes);
