@@ -39,6 +39,7 @@ NTSTATUS Ext4LabPrepareRecoveredSuper(const EXT2_SUPER_BLOCK *Baseline,
     if (!(Baseline->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) ||
         RtlCompareMemory(BeforeBlock + primary, Baseline, sizeof(*Baseline)) != sizeof(*Baseline))
         return STATUS_INVALID_DEVICE_STATE;
+    if (Baseline->s_log_block_size != 2 || Baseline->s_last_orphan) return STATUS_NOT_SUPPORTED;
     if (RtlCompareMemory(BeforeBlock, JournalBlock, primary) != primary ||
         RtlCompareMemory(BeforeBlock + primary + sizeof(encoded), JournalBlock + primary + sizeof(encoded),
                         BlockBytes - primary - sizeof(encoded)) != BlockBytes - primary - sizeof(encoded))
@@ -366,8 +367,12 @@ NTSTATUS Ext4CheckpointRecoveredJournal(EXT4_TX_IO *io, UCHAR *journalSuper, ULO
 #ifdef EXT4_LAB_512N_SUPER
     /* Only preflight/replay retains a dirty baseline. A clean-start writer
      * session cannot claim recovered-journal ownership. */
-    if (io->LabSuperBase && !(io->LabSuperBase->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER))
-        return STATUS_NOT_SUPPORTED;
+    if (io->LabSuperBase) {
+        if (!(io->LabSuperBase->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) || io->BlockBytes != 4096)
+            return STATUS_NOT_SUPPORTED;
+        status = Ext4LabCheckRecoveryStart(io->LabSuperBase);
+        if (!NT_SUCCESS(status)) return status;
+    }
 #endif
     bs = io->BlockBytes;
     if ((bs != 1024 && bs != 2048 && bs != 4096) || scratchBytes < bs) return STATUS_INVALID_PARAMETER;

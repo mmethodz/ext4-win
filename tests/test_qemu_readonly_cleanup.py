@@ -18,9 +18,11 @@ ORIGINAL_BOOT = lab.boot
 
 class NamedReadOnlyCleanupTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        build = Path(__file__).resolve().parents[1] / 'build'
+        build.mkdir(exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=build)
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).absolute()
+        self.root = Path(self.temporary.name).resolve()
         self.shared = self.root / 'standalone'
         self.shared.mkdir()
         (self.shared / 'stage.txt').write_text('Complete')

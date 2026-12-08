@@ -197,7 +197,23 @@ def main():
             replay_rejects+=1
         assert dll.Ext4LabPrepareRecoveredSuper(dirty_base,before_block,original_block,original_block,BS)<0
         assert dll.Ext4LabPrepareRecoveredSuper(dirty_base,before_block,original_block,before_block,BS)<0
+        assert dll.Ext4LabPrepareRecoveredSuper(dirty_base,before_block,original_block,C.byref(original_block,512),BS)<0
+        assert dll.Ext4LabPrepareRecoveredSuper(dirty_base,before_block,original_block,dirty_base,BS)<0
         assert dll.Ext4LabPrepareRecoveredSuper(baseline,before_block,original_block,canonical,BS)<0
+        guard_events=[]
+        guard_callbacks=(WRITE(lambda *args:guard_events.append('write') or 0),
+                         FLUSH(lambda *args:guard_events.append('flush') or 0),HOME(lambda *args:1))
+        broken_base=bytearray(naturally_dirty);broken_base[1020]^=1
+        orphan_base=bytearray(naturally_dirty);struct.pack_into('<I',orphan_base,232,5)
+        retire_guard_cases=0
+        for raw_base,bs in ((before[:1024],BS),(bytes(broken_base),BS),(natural(orphan_base),BS),(naturally_dirty,2048)):
+            rb=C.create_string_buffer(raw_base);guard=IO();guard.BlockBytes=bs;guard.JournalBlocks=1024
+            guard.FsBlocks=16384;guard.Write,guard.FlushDevice,guard.IsHomeBlock=guard_callbacks
+            guard.LabSuperBase=C.cast(rb,PTR)
+            active=C.create_string_buffer(journal(True));gs=C.create_string_buffer(BS)
+            assert dll.Ext4CheckpointRecoveredJournal(C.byref(guard),active,11,gs,BS)<0
+            assert guard.State==0 and not guard_events
+            retire_guard_cases+=1
         # Retire and finish only with the explicit dirty recovery baseline.
         # Inject each logical write/barrier; uncertainty must fence the session.
         def finish_recovery(fail_at=None):
@@ -233,6 +249,7 @@ def main():
             'unsupported_replay_primary_cases_refused_without_output_mutation':replay_rejects,
             'recovery_retirement_and_clean_finish_failure_boundaries_fenced':len(recovery_events),
             'overlapping_replay_buffers_and_clean_recovery_baseline_refused':True,
+            'invalid_retirement_baseline_or_geometry_refused_before_io':retire_guard_cases,
             'kernel_integration_translation_units_compiled_both_modes':['volume_tx.c','recover.c','atomic_io.c'],
             'physical_devices_or_vm_used':False,'disk_images_created':False}
         (output/'report.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result))
