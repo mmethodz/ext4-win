@@ -1,0 +1,22 @@
+/build/
+__pycache__/
+.vs/
+/Ext4Fsd/Debug/
+/Ext4Fsd/Release/
+/Ext4Fsd/x64/
+
+# Local editor state and build products.
+*.user
+*.suo
+*.obj
+*.pdb
+*.exe
+*.dll
+*.sys
+*.cat
+
+# Private signing material must never be published with source.
+*.pfx
+*.p12
+*.key
+*.pem
