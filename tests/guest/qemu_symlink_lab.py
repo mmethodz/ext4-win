@@ -237,6 +237,33 @@ def stage(directory, package, old, manifest, mode):
         answer(directory / 'updated.iso', payload, BASE / 'answer.clixml')
 
 
+def check_role_records(text, mode):
+    records = []
+    observations = []
+    for line in text.splitlines():
+        try:
+            value = json.loads(line.strip())
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        if value.get('result') == 'observed':
+            observations.append(value)
+        elif value.get('result') == 'passed' and value.get('role') in ('mapped', 'unmapped'):
+            records.append(value)
+    phases = ('cold',) if mode == 'upgrade' else ('initial', 'cold')
+    expected_pairs = {(phase, role) for phase in phases for role in ('mapped', 'unmapped')}
+    observed_pairs = {(row['phase'], row['role']) for row in records}
+    if expected_pairs != observed_pairs or len(records) != len(expected_pairs):
+        raise ValueError('Missing or duplicated successful role and boot phase')
+    if mode == 'upgrade' and (len(observations) != 1 or any(
+        observations[0]['paths'][name]['normal'].get('winerror') != 5
+        for name in ('bin', 'bin/tool.txt', 'lib', 'lib/pkg/library.txt')
+    )):
+        raise ValueError('The old driver did not reproduce the mapped-user lookup failure')
+    return records
+
+
 def run(name, mode, package, old, fixture, expected_driver, expected_old):
     import re
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,47}', name):
@@ -256,13 +283,16 @@ def run(name, mode, package, old, fixture, expected_driver, expected_old):
         raise ValueError('Expected generated fixture under build')
     expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
     directory = lab.LAB / 'symlink-runs' / name
+    # Keep exited process handles alive until cleanup checks their recorded PIDs.
+    # Otherwise Windows may reuse a PID between boot completion and the oracle.
+    guests = []
     with fresh_image_run(directory, OWNED, producer='qemu_symlink_lab') as images:
         shutil.copyfile(lab.FIRMWARE, directory / 'uefi-vars.fd')
         lab.prepare_disks(directory, fixture)
         stage(directory, package, old, fixture.with_suffix('.json'), mode)
         for phase in ('Mount', 'Restore'):
             images.guest_launch()
-            if not bounded_boot(phase, 'whpx', directory):
+            if not bounded_boot(phase, 'whpx', directory, on_started=guests.append):
                 raise RuntimeError('Unexpected test guest reset')
         actual = hashlib.sha256((directory / 'fixture.vhd').read_bytes()).hexdigest()
         if mode == 'upgrade' and actual != expected:
@@ -278,21 +308,7 @@ def run(name, mode, package, old, fixture, expected_driver, expected_old):
             or 'UPGRADE_PRESERVED_PERMANENT_LETTER_WITHOUT_EXPLICIT_MOUNT' not in text
         ):
             raise ValueError('Missing actual upgrade/permanent restoration proof')
-        records = []
-        for line in text.splitlines():
-            try:
-                value = json.loads(line.strip())
-            except ValueError:
-                continue
-            if (
-                isinstance(value, dict)
-                and value.get('result') == 'passed'
-                and value.get('role') in ('mapped', 'unmapped')
-            ):
-                records.append(value)
-        expected_records = 2 if mode == 'upgrade' else 4
-        if len(records) != expected_records:
-            raise ValueError(f'Expected {expected_records} limited successful role records, got{len(records)}')
+        records = check_role_records(text, mode)
         root = '/mnt/' + lab.ROOT.drive[0].lower() + lab.ROOT.as_posix()[2:]
         with (directory / 'linux-oracle.log').open('w') as log:
             subprocess.run(
@@ -319,7 +335,13 @@ def run(name, mode, package, old, fixture, expected_driver, expected_old):
             strict_linux_oracle=True,
         )
         (directory / 'result.json').write_text(json.dumps(result, indent=2))
-        print(f'Symlink {mode} guest regression passed; images disposed after oracle.', flush=True)
+    cleanup_report = json.loads((directory / 'image-cleanup.json').read_text())
+    cleanup_status = (
+        'images disposed after oracle'
+        if cleanup_report.get('remaining_count') == 0
+        else 'images retained pending a positive guest-exit check'
+    )
+    print(f'Symlink {mode} guest regression passed; {cleanup_status}.', flush=True)
 
 
 def cleanup(fixture):
@@ -336,12 +358,19 @@ def cleanup(fixture):
             if not directory.is_dir():
                 continue
             validate_run_directory(directory)
-            if (
-                any((directory / name).exists() for name in ('runner.lock', 'runner-linux.lock'))
-                or not run_guest_stopped(directory)
-            ):
+            if any((directory / name).exists() for name in ('runner.lock', 'runner-linux.lock')):
                 raise RuntimeError(f'Symlink run still active or uncertain: {directory.name}')
-            dispose_run_images(directory, OWNED, keep_images=True)
+            inventory = dispose_run_images(directory, OWNED, keep_images=True)
+            receipt_path = directory / 'image-cleanup.json'
+            receipt = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
+            certified_empty = (
+                inventory['remaining_count'] == 0
+                and receipt.get('producer') == 'qemu_symlink_lab'
+                and receipt.get('guest_stopped') is True
+                and receipt.get('remaining_count') == 0
+            )
+            if not certified_empty and not run_guest_stopped(directory):
+                raise RuntimeError(f'Symlink run still active or uncertain: {directory.name}')
             directories.append(directory)
     if BASE.exists():
         owned_base()

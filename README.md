@@ -55,9 +55,17 @@ Get-ChildItem -LiteralPath 'L:\bin'
 Set-Location -LiteralPath 'L:\lib'
 ```
 
+In Command Prompt, `cd /d L:\bin` enters the linked directory and `dir /b` lists its children. With an older driver that shows `bin` and `lib` as files, use `L:\usr\bin` and `L:\usr\lib` until you upgrade the Windows driver. The existing links on the Linux disk already contain the correct targets.
+
 Relative targets start at the link's containing directory. Absolute targets start at the root of the same ext4 volume. Each target component uses Linux spelling and the caller's directory search permissions. Directory listings and link inspection report a reparse point and mark it as a directory when the caller can reach a searchable directory target. A dangling link remains visible. An ordinary file open follows the link to its target. [Windows symbolic link behavior](https://learn.microsoft.com/en-us/windows/win32/fileio/symbolic-link-effects-on-file-systems-functions)
 
 The driver reads UTF-8 targets stored in the inode or in a data block. It refuses target names that cannot be represented safely as Windows path components, encrypted or inline-data-format links, and creation or deletion of link objects. In a sticky, world-writable directory, following a link requires the link owner to match the caller or the directory owner. [Linux protected symlinks](https://docs.kernel.org/admin-guide/sysctl/fs.html#protected-symlinks)
+
+A lookup follows up to 40 links in total. The kernel stack guard allows at most eight nested targets. Link cycles and longer chains fail the open, while the link itself can still be inspected.
+
+On Windows Server 2025 x64, upgrading `0.71.1.3` to `0.71.1.6` restored the permanent read-only letter and UID/GID mapping after restart. PowerShell and `cmd.exe` both entered `bin`, listed its children and read a file through it. Win32 reported the directory and reparse-point attributes together. The complete read-only test disk matched its original SHA-256. On a separate writable disk, the mapped user appended and flushed through a file symlink. After a cold Windows boot, Linux verified the target's contents, owner and mode, all 36 link inodes and their targets, and a clean `e2fsck -fn`.
+
+To reproduce the mounted tests, generate `build/tests/symlink-fixture-v1.vhd` with [the Linux fixture generator](tests/make_symlink_fixture.py). In the [Windows guest harness](tests/guest/qemu_symlink_lab.py), `--mode upgrade` exercises an installed `0.71.1.3` package and its permanent read-only letter across a restart. `--mode rw` checks writes through existing links on a separate copy. Both runs take explicit old and new signed SYS hashes. The [Linux verifier](tests/symlink_oracle.py) checks file contents, link inodes and link targets with stock e2fsprogs. After both runs, `--cleanup` releases the generated disks.
 
 ## Drive letters
 
