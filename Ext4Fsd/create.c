@@ -134,6 +134,10 @@ static NTSTATUS Ext4ScanLinkComponent(PEXT2_IRP_CONTEXT Context, PEXT2_VCB Vcb,
     status = Ext4EncodeUtf8(Name->Buffer, Name->Length, encoded, sizeof(encoded), &bytes);
     if (!NT_SUCCESS(status)) return status;
     status = Ext2ScanDir(Context, Vcb, Parent, Name, Inode, Entry);
+    /* A folded ambiguity proves that no exact name won the directory scan.
+     * Linux therefore sees a dangling payload component, independent of the
+     * Windows caller-name ambiguity policy. */
+    if (status == STATUS_OBJECT_NAME_COLLISION) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (NT_SUCCESS(status) && ((*Entry)->d_name.len != bytes ||
         RtlCompareMemory((*Entry)->d_name.name, encoded, bytes) != bytes)) {
         Ext2FreeEntry(*Entry);
