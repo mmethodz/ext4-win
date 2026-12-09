@@ -28,6 +28,8 @@ def main():
     dll.TestReparse.argtypes = [ptr,u32,u32,u32,C.c_wchar_p,ptr,u32,ptr]
     dll.TestMutationHandle.restype = u32
     dll.TestMutationHandle.argtypes = [u32,u32,u32,ptr]
+    dll.TestVolumeFallback.restype = u32
+    dll.TestVolumeFallback.argtypes = [u32,u32,u32,ptr,u32,ptr]
     results = []
 
     def decode(name, payload, expected=SUCCESS, result=None, flags=0, blocks=None,
@@ -102,6 +104,8 @@ def main():
     query('absolute-drive-query',b'/usr/lib',substitute='\\??\\R:\\usr\\lib',print_name='\\usr\\lib',relative=False)
     query('absolute-nt-volume-query',b'/usr/lib',volume='\\??\\Volume{123}',
           substitute='\\??\\Volume{123}\\usr\\lib',print_name='\\usr\\lib',relative=False)
+    query('absolute-temporary-volume-query',b'/usr/lib',volume=None,
+          substitute='\\??\\GLOBALROOT\\Device\\Ext4HostVolume\\usr\\lib',print_name='\\usr\\lib',relative=False)
     query('no-follow-required',b'usr/bin',nofollow=0,status=NO_REPARSE)
     for kind,label in ((1,'raw-volume'),(2,'control'),(3,'bad-ccb'),(4,'bad-fcb-size'),
                        (5,'mismatched-fileobject'),(6,'missing-fileobject')):
@@ -111,6 +115,34 @@ def main():
     query('exact-output',b'usr/bin',capacity=34,substitute='usr\\bin',print_name='usr\\bin')
     query('long-relative-query',b'a'*4095,substitute='a'*4095,print_name='a'*4095)
     query('bad-query-payload',b'C:/host',status=INVALID)
+    fallback_cases = [(f'missing-name-{code:08x}',0,code,0,0) for code in
+                      (0xC000000F,0xC0000034,0xC000003A,0xC0000225)]
+    fallback_cases += [(label,scenario,0xC0000034,0,expected) for label,scenario,expected in (
+        ('removed',1,0xC000026E),('unmounted',2,0xC000026E),('dismounting',3,0xC000026E),
+        ('unowned-letter',4,0xC0000034),('unassigned-letter',5,0xC0000034),
+        ('invalid-letter',6,0xC0000034),('missing-real-device',7,0xC0000034),
+        ('device-namespace-rejected',8,0xC0000034),('object-query-failure',9,0xC0000185),
+        ('failed-volume-buffer-freed',10,0))]
+    fallback_cases += [('mountmgr-success-no-fallback',0,0,0,0),
+                       ('unrelated-error-no-fallback',0,0xC0000022,0,0xC0000022),
+                       ('object-allocation-failure',0,0xC0000034,1,0xC000009A),
+                       ('result-allocation-failure',0,0xC0000034,2,0xC000009A)]
+    for label,scenario,mount_status,fail,expected in fallback_cases:
+        output = C.create_string_buffer(1024)
+        metrics = (u32*5)()
+        status = dll.TestVolumeFallback(scenario,mount_status,fail,output,len(output),metrics)
+        if status != expected or metrics[1] or metrics[4]:
+            raise ValueError(f'{label}: status/lock/pool{status:08x}/{list(metrics)}')
+        if status == SUCCESS:
+            value = output.raw[:metrics[0]].decode('utf-16-le')
+            target = 'R:' if mount_status == 0 else '\\??\\GLOBALROOT\\Device\\Ext4HostVolume'
+            if value != target: raise ValueError(f'{label}: bad volume target{value!r}')
+        elif metrics[0]:
+            raise ValueError('Failed fallback published a partial name')
+        if mount_status in (0,0xC0000022) and (metrics[2] or metrics[3]):
+            raise ValueError('Fallback ran for a successful or unrelated-error MountMgr result')
+        results.append(dict(name='volume-fallback-'+label,status=f'0x{status:08x}',
+                            locked_device_queries=metrics[3],pool_balanced=True))
     for request in (0,1):
         for kind,label,expected in ((1,'raw-volume',NO_REPARSE),(2,'control',0xC0000010),
                                     (3,'bad-ccb',NO_REPARSE)):

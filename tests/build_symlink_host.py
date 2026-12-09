@@ -21,6 +21,7 @@ def build_host():
     for name in ('Ext4ReadSymlinkTarget', 'Ext2GetReparsePoint'):
         (out / (name + '.inc')).write_text(body(source, r'(?m)^NTSTATUS\s*\n' + name + r'\s*\('))
     (out / 'reparse_handle.inc').write_text(body(source, r'(?m)^static BOOLEAN Ext4ReparseFileHandle\('))
+    (out / 'reparse_volume.inc').write_text(body(source, r'(?m)^static NTSTATUS Ext4ReparseVolumeName\('))
     (out / 'reparse_mutation_gate.inc').write_text(body(source,
         r'(?m)^    if \(FsControlCode == FSCTL_SET_REPARSE_POINT'))
     (out / 'Ext4DecodeUtf8.inc').write_text(body((build.SOURCE / 'openpolicy.c').read_text(),
@@ -38,6 +39,7 @@ def build_host():
     libraries = sdk / 'Lib' / build.KIT / 'um/x64'
     subprocess.run([compiler / 'link.exe', '/nologo', '/dll', '/noentry', '/nodefaultlib', '/opt:ref',
                     f'/out:{dll}', '/export:TestDecode', '/export:TestReparse', '/export:TestMutationHandle',
+                    '/export:TestVolumeFallback',
                     *[out / path.with_suffix('.obj').name for path in sources],
                     libraries / 'ntdll.lib', libraries / 'kernel32.lib',
                     vc / 'lib/x64/vcruntime.lib', sdk / 'Lib' / build.KIT / 'ucrt/x64/ucrt.lib',

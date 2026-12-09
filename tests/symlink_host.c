@@ -14,6 +14,9 @@ static const UCHAR *Payload;
 static ULONG PayloadBytes, ShortRead, FailAllocation, Allocations, Outstanding, Reads;
 static NTSTATUS ReadStatus, Completion;
 static const WCHAR *VolumeName;
+static const WCHAR *DeviceName;
+static NTSTATUS VolumeStatus, DeviceStatus;
+static ULONG FailedVolumeBuffer, SharedHolders, SharedAcquisitions, DeviceQueries;
 
 PVOID Ext2AllocatePool(POOL_TYPE Type, SIZE_T Bytes, ULONG Tag)
 {
@@ -60,8 +63,12 @@ NTSTATUS Ext2ReadSymlink(PEXT2_IRP_CONTEXT Context, PEXT2_VCB Vcb, PEXT2_MCB Mcb
 
 static NTSTATUS HostVolumeName(PVOID Device, PUNICODE_STRING Name)
 {
-    ULONG bytes = (ULONG)wcslen(VolumeName) * sizeof(WCHAR);
+    ULONG bytes;
     UNREFERENCED_PARAMETER(Device);
+    if (!NT_SUCCESS(VolumeStatus) && !FailedVolumeBuffer) {
+        return VolumeStatus;
+    }
+    bytes = (ULONG)wcslen(VolumeName) * sizeof(WCHAR);
     Name->Buffer = Ext2AllocatePool(PagedPool, bytes + sizeof(WCHAR), 'NL2E');
     if (!Name->Buffer) {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -69,7 +76,45 @@ static NTSTATUS HostVolumeName(PVOID Device, PUNICODE_STRING Name)
     memcpy(Name->Buffer, VolumeName, bytes + sizeof(WCHAR));
     Name->Length = (USHORT)bytes;
     Name->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+    return VolumeStatus;
+}
+
+static NTSTATUS HostDeviceName(PVOID Device, POBJECT_NAME_INFORMATION Name,
+                               ULONG Capacity, PULONG Needed)
+{
+    ULONG bytes = (ULONG)wcslen(DeviceName) * sizeof(WCHAR);
+    UNREFERENCED_PARAMETER(Device);
+    ++DeviceQueries;
+    if (!SharedHolders) {
+        return STATUS_ACCESS_DENIED;
+    }
+    *Needed = sizeof(*Name) + bytes + sizeof(WCHAR);
+    if (!NT_SUCCESS(DeviceStatus)) {
+        return DeviceStatus;
+    }
+    if (!Name || Capacity < *Needed) {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    Name->Name.Buffer = (PWCHAR)(Name + 1);
+    Name->Name.Length = (USHORT)bytes;
+    Name->Name.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+    memcpy(Name->Name.Buffer, DeviceName, bytes + sizeof(WCHAR));
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN HostAcquireShared(PERESOURCE Resource, BOOLEAN Wait)
+{
+    UNREFERENCED_PARAMETER(Resource);
+    UNREFERENCED_PARAMETER(Wait);
+    ++SharedHolders;
+    ++SharedAcquisitions;
+    return TRUE;
+}
+
+static VOID HostReleaseShared(PERESOURCE Resource)
+{
+    UNREFERENCED_PARAMETER(Resource);
+    --SharedHolders;
 }
 
 NTSTATUS Ext2CompleteIrpContext(PEXT2_IRP_CONTEXT Context, NTSTATUS Status)
@@ -87,11 +132,17 @@ NTSTATUS Ext2QueueRequest(PEXT2_IRP_CONTEXT Context)
 }
 
 #define IoVolumeDeviceToDosName HostVolumeName
+#define ObQueryNameString HostDeviceName
+#define ExAcquireResourceSharedLite HostAcquireShared
+#define ExReleaseResourceLite HostReleaseShared
+#define ExAllocatePool2(Flags, Bytes, Tag) Ext2AllocatePool(PagedPool, Bytes, Tag)
+#define ExFreePoolWithTag(Value, Tag) Ext2FreePool(Value, Tag)
 #undef ExFreePool
 #define ExFreePool(Value) Ext2FreePool(Value, 'NL2E')
 #include "Ext4DecodeUtf8.inc"
 #include "Ext4ReadSymlinkTarget.inc"
 #include "reparse_handle.inc"
+#include "reparse_volume.inc"
 #include "Ext2GetReparsePoint.inc"
 
 #undef IsExt2FsDevice
@@ -128,6 +179,9 @@ static VOID Setup(PEXT2_VCB Vcb, PEXT2_MCB Mcb, const UCHAR *Bytes, ULONG Length
     PayloadBytes = Length;
     Reads = Allocations = Outstanding = 0;
     Completion = STATUS_UNSUCCESSFUL;
+    VolumeStatus = DeviceStatus = STATUS_SUCCESS;
+    SharedHolders = SharedAcquisitions = DeviceQueries = FailedVolumeBuffer = 0;
+    DeviceName = L"\\Device\\Ext4HostVolume";
 }
 
 NTSTATUS TestDecode(const UCHAR *Bytes, ULONG Length, ULONG Flags, ULONGLONG Blocks,
@@ -161,6 +215,50 @@ NTSTATUS TestDecode(const UCHAR *Bytes, ULONG Length, ULONG Flags, ULONGLONG Blo
     return status;
 }
 
+NTSTATUS TestVolumeFallback(ULONG Scenario, NTSTATUS MountStatus, ULONG Fail,
+                            WCHAR *Output, ULONG Capacity, ULONG *Metrics)
+{
+    EXT2_VCB vcb;
+    EXT2_MCB mcb;
+    UNICODE_STRING name = {0};
+    NTSTATUS status;
+    Setup(&vcb, &mcb, (const UCHAR *)"usr/bin", 7, 0, 0, 0, 4096, 0);
+    VolumeName = L"R:";
+    VolumeStatus = MountStatus;
+    FailAllocation = Fail;
+    vcb.Flags = VCB_MOUNTED;
+    vcb.TemporaryLetter = 'R';
+    vcb.TemporaryLetterHandle = (HANDLE)1;
+    vcb.RealDevice = (PDEVICE_OBJECT)1;
+    switch (Scenario) {
+    case 1: vcb.Flags |= VCB_DEVICE_REMOVED; break;
+    case 2: vcb.Flags = 0; break;
+    case 3: vcb.Flags |= VCB_DISMOUNT_PENDING; break;
+    case 4: vcb.TemporaryLetterHandle = NULL; break;
+    case 5: vcb.TemporaryLetter = 0; break;
+    case 6: vcb.TemporaryLetter = 'r'; break;
+    case 7: vcb.RealDevice = NULL; break;
+    case 8: DeviceName = L"\\??\\C:"; break;
+    case 9: DeviceStatus = STATUS_IO_DEVICE_ERROR; break;
+    case 10: FailedVolumeBuffer = TRUE; break;
+    }
+    status = Ext4ReparseVolumeName(&vcb, &name);
+    Metrics[0] = name.Length;
+    Metrics[1] = SharedHolders;
+    Metrics[2] = SharedAcquisitions;
+    Metrics[3] = DeviceQueries;
+    if (name.Buffer) {
+        if (name.Length <= Capacity) {
+            memcpy(Output, name.Buffer, name.Length);
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        Ext2FreePool(name.Buffer, 'NL2E');
+    }
+    Metrics[4] = Outstanding;
+    return status;
+}
+
 NTSTATUS TestReparse(const UCHAR *Bytes, ULONG Length, ULONG Blocks, ULONG NoFollow,
                      const WCHAR *Volume, PVOID Output, ULONG Capacity, ULONG *Metrics)
 {
@@ -177,6 +275,14 @@ NTSTATUS TestReparse(const UCHAR *Bytes, ULONG Length, ULONG Blocks, ULONG NoFol
     ShortRead = FailAllocation = 0;
     ReadStatus = STATUS_SUCCESS;
     VolumeName = Volume;
+    if (!Volume) {
+        VolumeName = L"R:";
+        VolumeStatus = STATUS_NO_SUCH_FILE;
+        vcb.Flags = VCB_MOUNTED;
+        vcb.TemporaryLetter = 'R';
+        vcb.TemporaryLetterHandle = (HANDLE)1;
+        vcb.RealDevice = (PDEVICE_OBJECT)1;
+    }
     fcb.Vcb = &vcb;
     fcb.Mcb = &mcb;
     context.Fcb = &fcb;
