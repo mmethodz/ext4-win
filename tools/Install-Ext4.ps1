@@ -241,6 +241,9 @@ $reboot = $false
 Write-Verbose 'Staging the primitive driver package with Windows SetupAPI.'
 if (![Ext4Win.PrimitivePackage]::DiInstallDriverW([IntPtr]::Zero, $inf.FullName, 0, [ref]$reboot)) {
     $installError = [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    if ($Upgrade -and $installError.NativeErrorCode -eq [int]0x800B0109) {
+        throw 'Windows rejected the upgrade because its signing chain ends in an untrusted root (0x800B0109). Matching the installed signer does not grant installation trust. Review the verified public signing certificate and Windows driver-signing policy; setup did not import certificates or override that policy.'
+    }
     if ($installError.NativeErrorCode -eq [int]0x800B0100) {
         throw 'Windows could not find a driver package signature (0x800B0100). The default build is unsigned. A normal host needs a production-signed package. The test-signed build is for the disposable Windows guest.'
     }

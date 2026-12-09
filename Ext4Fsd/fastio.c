@@ -43,7 +43,7 @@ Ext2IsFastIoPossible(
 {
     FAST_IO_POSSIBLE IsPossible = FastIoIsNotPossible;
 
-    if (!Fcb || !FsRtlOplockIsFastIoPossible(Ext4FileOplock(Fcb)))
+    if (!Fcb || IsInodeSymLink(Fcb->Inode) || !FsRtlOplockIsFastIoPossible(Ext4FileOplock(Fcb)))
         return IsPossible;
 
     IsPossible = FastIoIsQuestionable;
@@ -95,7 +95,7 @@ Ext2FastIoCheckIfPossible (
             ASSERT((Fcb->Identifier.Type == EXT2FCB) &&
                    (Fcb->Identifier.Size == sizeof(EXT2_FCB)));
 
-            if (Fcb->Vcb->VolumeTx) {
+            if (Fcb->Vcb->VolumeTx || IsInodeSymLink(Fcb->Inode)) {
                 __leave;
             }
 
@@ -184,7 +184,7 @@ Ext2FastIoRead (IN PFILE_OBJECT         FileObject,
         return FALSE;
     }
 
-    if (Fcb->Identifier.Type == EXT2FCB && Fcb->Vcb->VolumeTx) return FALSE;
+    if (Fcb->Identifier.Type != EXT2FCB || Fcb->Vcb->VolumeTx || IsInodeSymLink(Fcb->Inode)) return FALSE;
 
     ASSERT((Fcb->Identifier.Type == EXT2FCB) &&
            (Fcb->Identifier.Size == sizeof(EXT2_FCB)));
@@ -215,7 +215,7 @@ Ext2FastIoWrite (
     BOOLEAN     Locked = FALSE;
 
     Fcb = (PEXT2_FCB) FileObject->FsContext;
-    if (Fcb == NULL)
+    if (!Fcb || Fcb->Identifier.Type != EXT2FCB || IsInodeSymLink(Fcb->Inode))
         return FALSE;
 
     __try {
@@ -1134,6 +1134,11 @@ Ext2PreAcquireForCreateSection(
     NTSTATUS        status;
 
     ASSERT(cd->Operation == FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION);
+    /* A no-follow handle exposes link metadata through FSCTL_GET_REPARSE_POINT.
+     * Only the followed target is a stream that the memory manager can map. */
+    if (Fcb->Identifier.Type == EXT2FCB && IsInodeSymLink(Fcb->Inode) &&
+        cd->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection)
+        return STATUS_INVALID_FILE_FOR_SECTION;
     if (Fcb->Identifier.Type == EXT2FCB &&
         cd->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
         (cd->Parameters.AcquireForSectionSynchronization.PageProtection &
