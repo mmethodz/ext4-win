@@ -12,6 +12,7 @@
 #include "ext2fs.h"
 #include "ext4allocation.h"
 #include "ext4dir_cursor.h"
+#include "ext4lookup.h"
 
 /* GLOBALS ***************************************************************/
 
@@ -58,6 +59,36 @@ Ext2GetInfoLength(IN FILE_INFORMATION_CLASS  FileInformationClass)
     return 0;
 }
 
+BOOLEAN Ext4SymlinkDirectoryForHandle(PEXT2_IRP_CONTEXT IrpContext,
+    PEXT2_VCB Vcb, PEXT2_CCB Ccb, PEXT2_MCB Parent,
+    PUNICODE_STRING Name, PEXT2_MCB *Entry)
+{
+    EXT2_IRP_CONTEXT probe;
+    PEXT2_MCB target = NULL;
+    NTSTATUS status;
+    BOOLEAN directory = FALSE;
+    if (!Ccb || (Ccb->OpenRole != EXT2_ROLE_ROOT && Ccb->OpenRole != EXT2_ROLE_PUBLIC))
+        return FALSE;
+    probe = *IrpContext;
+    probe.ReaderIds = Ccb->OpenIds;
+    if (Ccb->OpenRole == EXT2_ROLE_PUBLIC)
+        SetFlag(probe.Flags, IRP_CONTEXT_FLAG_PUBLIC_READER);
+    else
+        ClearFlag(probe.Flags, IRP_CONTEXT_FLAG_PUBLIC_READER);
+    if (!*Entry) {
+        status = Ext2LookupFile(&probe, Vcb, Name, Parent, Entry, EXT2_LOOKUP_NOT_FOLLOW);
+        if (!NT_SUCCESS(status) || !*Entry) return FALSE;
+    }
+    if (!S_ISLNK((*Entry)->Inode.i_mode)) return FALSE;
+    status = Ext4ResolveSymlink(&probe, Vcb, Parent, *Entry, 0, &target);
+    if (target) {
+        directory = NT_SUCCESS(status) && !IsFileDeleted(target) && S_ISDIR(target->Inode.i_mode) &&
+            (!Ext2IsPublicOpen(&probe) || Ext2ReaderAllowed(&probe, &target->Inode, 1));
+        Ext2DerefMcb(target);
+    }
+    return directory;
+}
+
 NTSTATUS
 Ext2ProcessEntry(
     IN PEXT2_IRP_CONTEXT    IrpContext,
@@ -84,7 +115,6 @@ Ext2ProcessEntry(
     PFILE_NAMES_INFORMATION         FNI = NULL;
 
     PEXT2_MCB   Mcb = NULL;
-    PEXT2_MCB   Target = NULL;
 
     NTSTATUS    Status = STATUS_SUCCESS;
     struct inode Inode = { 0 };
@@ -98,7 +128,7 @@ Ext2ProcessEntry(
     ULONG   FileAttributes = 0;
 
     BOOLEAN IsEntrySymlink = FALSE;
-    BOOLEAN reader = IrpContext->Ccb && FlagOn(IrpContext->Ccb->Flags, CCB_PUBLIC_READER);
+    BOOLEAN IsLinkDirectory = FALSE;
 
     *EntrySize = 0;
     NameLength = pName->Length;
@@ -128,12 +158,7 @@ Ext2ProcessEntry(
     DEBUG(DL_CP, ("Ext2ProcessDirEntry: %wZ in %wZ\n", pName, &Dcb->Mcb->FullName ));
 
     Mcb = Ext2SearchMcb(Vcb, Dcb->Mcb, pName);
-    if (NULL != Mcb) {
-        if (!reader && S_ISLNK(Mcb->Inode.i_mode) && NULL == Mcb->Target) {
-            Ext2FollowLink( IrpContext, Vcb, Dcb->Mcb, Mcb, 0);
-        }
-
-    } else {
+    if (NULL == Mcb) {
 
         Inode.i_ino = in;
         Inode.i_sb = &Vcb->sb;
@@ -148,51 +173,29 @@ Ext2ProcessEntry(
             goto errorout;
         }
 
-        if (S_ISDIR(Inode.i_mode) || S_ISREG(Inode.i_mode)) {
-        } else if (S_ISLNK(Inode.i_mode)) {
-            DEBUG(DL_RES, ("Ext2ProcessDirEntry: SymLink: %wZ\\%wZ\n",
-                           &Dcb->Mcb->FullName, pName));
-            if (!reader) Ext2LookupFile(IrpContext, Vcb, pName, Dcb->Mcb, &Mcb,0);
-
-            if (Mcb && IsMcbSpecialFile(Mcb)) {
-                Ext2DerefMcb(Mcb);
-                Mcb = NULL;
-            }
-        } else {
+        if (!S_ISDIR(Inode.i_mode) && !S_ISREG(Inode.i_mode) && !S_ISLNK(Inode.i_mode)) {
             Inode.i_size = 0;
         }
     }
 
+    IsEntrySymlink = S_ISLNK(Mcb ? Mcb->Inode.i_mode : Inode.i_mode);
+    if (IsEntrySymlink)
+        IsLinkDirectory = Ext4SymlinkDirectoryForHandle(IrpContext, Vcb, IrpContext->Ccb,
+            Dcb->Mcb, pName, &Mcb);
+
     if (Mcb != NULL)  {
 
         FileAttributes = Mcb->FileAttr;
-        if (reader && S_ISLNK(Mcb->Inode.i_mode)) {
-            FileAttributes = FILE_ATTRIBUTE_REPARSE_POINT;
+        if (IsEntrySymlink) {
+            FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+            FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
             FileSize = Mcb->Inode.i_size;
-        } else if (IsMcbSymLink(Mcb)) {
-            Target = Mcb->Target;
-            ASSERT(Target);
-            ASSERT(!IsMcbSymLink(Target));
-            if (IsMcbDirectory(Target)) {
-                FileSize = 0;
-                FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
-            } else {
-                FileSize = Target->Inode.i_size;
-            }
-            if (IsFileDeleted(Target)) {
-                ClearFlag(FileAttributes, FILE_ATTRIBUTE_DIRECTORY);
-                FileSize = 0;
-            }
         } else {
             if (IsMcbDirectory(Mcb)) {
                 FileSize = 0;
             } else {
                 FileSize = Mcb->Inode.i_size;
             }
-        }
-
-        if (IsInodeSymLink(&Mcb->Inode)) {
-            IsEntrySymlink = TRUE;
         }
 
     } else {
@@ -216,6 +219,11 @@ Ext2ProcessEntry(
             SetFlag(FileAttributes, FILE_ATTRIBUTE_READONLY);
         }
     }
+
+    /* Directory type is only a local hint from this handle's bounded identity.
+     * The link retains its own size, timestamps, inode ID and reparse tag. */
+    if (IsLinkDirectory)
+        FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
 
     if (FileAttributes == 0)
         FileAttributes = FILE_ATTRIBUTE_NORMAL;
@@ -344,6 +352,7 @@ FormatEntry:
         }
 
         FBI->FileAttributes = FileAttributes;
+        if (IsEntrySymlink) FBI->EaSize = IO_REPARSE_TAG_SYMLINK;
 
         FBI->FileNameLength = NameLength;
         if (InfoLength + NameLength > Length) {
@@ -352,9 +361,6 @@ FormatEntry:
 
         if (FIB) {
             FIB->FileId.QuadPart = (LONGLONG)in;
-            if (IsEntrySymlink) {
-                FIB->EaSize = IO_REPARSE_TAG_SYMLINK;
-            }
             RtlCopyMemory(&FIB->FileName[0], &pName->Buffer[0], NameLength);
         } else {
             RtlCopyMemory(&FBI->FileName[0], &pName->Buffer[0], NameLength);

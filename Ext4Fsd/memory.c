@@ -380,13 +380,7 @@ Ext2FreeCcb (IN PEXT2_VCB Vcb, IN PEXT2_CCB Ccb)
     if (Ccb->SymLink) {
         DEBUG(DL_INF, ( "Ext2FreeCcb: Ccb SymLink: %wZ.\n",
                         &Ccb->SymLink->FullName));
-        if (IsFileDeleted(Ccb->SymLink->Target)) {
-            Ext2UnlinkMcb(Vcb, Ccb->SymLink);
-            Ext2DerefMcb(Ccb->SymLink);
-            Ext2LinkHeadMcb(Vcb, Ccb->SymLink);
-        } else {
-            Ext2DerefMcb(Ccb->SymLink);
-        }
+        Ext2DerefMcb(Ccb->SymLink);
     }
 
     if (Ccb->DirectorySearchPattern.Buffer != NULL) {
@@ -1372,65 +1366,36 @@ Ext2BuildName(
     IN PUNICODE_STRING      Parent
 )
 {
-    USHORT  Length = 0;
-    USHORT  ParentLen = 0;
-    BOOLEAN bBackslash = TRUE;
+    ULONG parentBytes = Parent ? Parent->Length : 0;
+    ULONG pos = parentBytes / sizeof(WCHAR), length;
+    BOOLEAN separator;
+    PWCHAR buffer;
 
-    /* free the original buffer */
+    if (!Target || !File || (File->Length && !File->Buffer) ||
+        (parentBytes && !Parent->Buffer) || ((File->Length | parentBytes) & 1))
+        return FALSE;
+    separator = Parent && (!pos || Parent->Buffer[pos - 1] != L'\\') &&
+                (!File->Length || File->Buffer[0] != L'\\');
+    length = parentBytes + File->Length + (separator ? sizeof(WCHAR) : 0);
+    /* A resolved Linux link can extend an otherwise short Windows path. Both
+     * the byte length and the terminating WCHAR must fit in UNICODE_STRING. */
+    if (length > MAXUSHORT - sizeof(WCHAR)) return FALSE;
+    buffer = Ext2AllocatePool(PagedPool, length + sizeof(WCHAR), EXT2_FNAME_MAGIC);
+    if (!buffer) return FALSE;
+
+    if (parentBytes) RtlCopyMemory(buffer, Parent->Buffer, parentBytes);
+    if (separator) buffer[pos++] = L'\\';
+    if (File->Length) RtlCopyMemory(buffer + pos, File->Buffer, File->Length);
+    buffer[length / sizeof(WCHAR)] = L'\0';
+
     if (Target->Buffer) {
         DEC_MEM_COUNT(PS_MCB_NAME, Target->Buffer, Target->MaximumLength);
         Ext2FreePool(Target->Buffer, EXT2_FNAME_MAGIC);
-        Target->Length = Target->MaximumLength = 0;
     }
-
-    /* check the parent directory's name and backslash */
-    if (Parent && Parent->Buffer && Parent->Length > 0) {
-        ParentLen = Parent->Length / sizeof(WCHAR);
-        if (Parent->Buffer[ParentLen - 1] == L'\\') {
-            bBackslash = FALSE;
-        }
-    }
-
-    if (Parent == NULL || File->Buffer[0] == L'\\') {
-        /* must be root inode */
-        ASSERT(ParentLen == 0);
-        bBackslash = FALSE;
-    }
-
-    /* allocate and initialize new name buffer */
-    Length  = File->Length;
-    Length += (ParentLen + (bBackslash ? 1 : 0)) * sizeof(WCHAR);
-
-    Target->Buffer = Ext2AllocatePool(
-                         PagedPool,
-                         Length + 2,
-                         EXT2_FNAME_MAGIC
-                     );
-
-    if (!Target->Buffer) {
-        DEBUG(DL_ERR, ( "Ex2BuildName: failed to allocate name bufer.\n"));
-        return FALSE;
-    }
-    RtlZeroMemory(Target->Buffer, Length + 2);
-
-    if (ParentLen) {
-        RtlCopyMemory(&Target->Buffer[0],
-                      Parent->Buffer,
-                      ParentLen * sizeof(WCHAR));
-    }
-
-    if (bBackslash) {
-        Target->Buffer[ParentLen++] = L'\\';
-    }
-
-    RtlCopyMemory( &Target->Buffer[ParentLen],
-                   File->Buffer,
-                   File->Length);
-
-    INC_MEM_COUNT(PS_MCB_NAME, Target->Buffer, Length + 2);
-    Target->Length = Length;
-    Target->MaximumLength = Length + 2;
-
+    Target->Buffer = buffer;
+    Target->Length = (USHORT)length;
+    Target->MaximumLength = (USHORT)(length + sizeof(WCHAR));
+    INC_MEM_COUNT(PS_MCB_NAME, buffer, Target->MaximumLength);
     return TRUE;
 }
 
@@ -1559,10 +1524,6 @@ Ext2FreeMcb (IN PEXT2_VCB Vcb, IN PEXT2_MCB Mcb)
 
     DEBUG(DL_INF, ( "Ext2FreeMcb: Mcb %wZ will be freed.\n", &Mcb->FullName));
 
-    if (IsMcbSymLink(Mcb) && Mcb->Target) {
-        Ext2DerefMcb(Mcb->Target);
-    }
-
     if (FsRtlNumberOfRunsInLargeMcb(&Mcb->Extents)) {
         DEBUG(DL_EXT, ("List data extents for: %wZ\n", &Mcb->FullName));
         Ext2ListExtents(&Mcb->Extents);
@@ -1638,6 +1599,9 @@ Ext2SearchMcbWithoutLock(
 
         Ext2ReferMcb(Parent);
 
+        /* Lookup resolves links under its caller before touching this cache. */
+        if (!S_ISDIR(Parent->Inode.i_mode)) __leave;
+
         if (Ext2IsDot(FileName)) {
             TmpMcb = Parent;
             Ext2ReferMcb(Parent);
@@ -1656,17 +1620,7 @@ Ext2SearchMcbWithoutLock(
             __leave;
         }
 
-        if (IsMcbSymLink(Parent)) {
-            if (Parent->Target) {
-                TmpMcb = Parent->Target->Child;
-                ASSERT(!IsMcbSymLink(Parent->Target));
-            } else {
-                TmpMcb = NULL;
-                __leave;
-            }
-        } else {
-            TmpMcb = Parent->Child;
-        }
+        TmpMcb = Parent->Child;
 
         volume = Parent->Inode.i_sb ? Parent->Inode.i_sb->s_priv : NULL;
         ignoreCase = !(volume && volume->Codepage.PageTable &&
@@ -1708,11 +1662,8 @@ Ext2InsertMcb (
             TRUE );
         LockAcquired = TRUE;
 
-        /* use it's target if it's a symlink */
-        if (IsMcbSymLink(Parent)) {
-            Parent = Parent->Target;
-            ASSERT(!IsMcbSymLink(Parent));
-        }
+        ASSERT(S_ISDIR(Parent->Inode.i_mode));
+        if (!S_ISDIR(Parent->Inode.i_mode)) __leave;
 
         Mcb = Parent->Child;
         while (Mcb) {
@@ -1831,9 +1782,6 @@ Ext2CleanupAllMcbs(PEXT2_VCB Vcb)
         while (Mcb = Ext2FirstUnusedMcb(Vcb, TRUE, Vcb->NumOfMcb)) {
             while (Mcb) {
                 PEXT2_MCB Next = Mcb->Next;
-                if (IsMcbSymLink(Mcb)) {
-                    Mcb->Target = NULL;
-                }
                 Ext2FreeMcb(Vcb, Mcb);
                 Mcb = Next;
             }
@@ -3034,7 +2982,7 @@ Ext2FirstUnusedMcb(PEXT2_VCB Vcb, BOOLEAN Wait, ULONG Number)
 
             if (Mcb->Fcb == NULL && !IsMcbRoot(Mcb) &&
                     Mcb->Refercount == 0 &&
-                    (Mcb->Child == NULL || IsMcbSymLink(Mcb))) {
+                    Mcb->Child == NULL) {
 
                 Ext2RemoveMcb(Vcb, Mcb);
                 ClearLongFlag(Mcb->Flags, MCB_VCB_LINK);

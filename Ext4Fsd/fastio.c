@@ -300,6 +300,9 @@ Ext2FastIoQueryBasicInfo (
             }
             Ccb = (PEXT2_CCB) FileObject->FsContext2;
             Mcb = Fcb->Mcb;
+            /* A link handle needs the caller-scoped directory hint from the
+             * normal query path. A followed handle already has a target FCB. */
+            if (IsInodeSymLink(Fcb->Inode)) __leave;
             ASSERT((Fcb->Identifier.Type == EXT2FCB) &&
                    (Fcb->Identifier.Size == sizeof(EXT2_FCB)));
 #if EXT2_DEBUG
@@ -411,6 +414,8 @@ Ext2FastIoQueryStandardInfo (
                 IoStatus->Status = STATUS_INVALID_PARAMETER;
                 __leave;
             }
+
+            if (IsInodeSymLink(Fcb->Inode)) __leave;
 
             ASSERT((Fcb->Identifier.Type == EXT2FCB) &&
                    (Fcb->Identifier.Size == sizeof(EXT2_FCB)));
@@ -944,6 +949,8 @@ Ext2FastIoQueryNetworkOpenInfo (
                (Fcb->Identifier.Size == sizeof(EXT2_FCB)));
         Ccb = (PEXT2_CCB) FileObject->FsContext2;
         Mcb = Fcb->Mcb;
+
+        if (IsInodeSymLink(Fcb->Inode)) __leave;
 
 #if EXT2_DEBUG
         DEBUG(DL_INF, (

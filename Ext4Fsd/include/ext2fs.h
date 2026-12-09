@@ -1010,6 +1010,11 @@ typedef struct _EXT2_CCB {
     // Mcb of it's symbol link
     PEXT2_MCB           SymLink;
 
+    /* Opening identity bounds optional symlink target hints during directory
+     * queries, including work deferred to a system worker thread. */
+    ULONG               OpenRole;
+    EXT4_IDS            OpenIds;
+
     // State that may need to be maintained
     UNICODE_STRING      DirectorySearchPattern;
 
@@ -1319,15 +1324,6 @@ Ext2NoOpRelease (IN PVOID Fcb);
 
 BOOLEAN
 Ext2IsNameValid(PUNICODE_STRING FileName);
-
-NTSTATUS
-Ext2FollowLink (
-    IN PEXT2_IRP_CONTEXT    IrpContext,
-    IN PEXT2_VCB            Vcb,
-    IN PEXT2_MCB            Parent,
-    IN PEXT2_MCB            Mcb,
-    IN ULONG                Linkdep
-);
 
 NTSTATUS
 Ext2ScanDir (

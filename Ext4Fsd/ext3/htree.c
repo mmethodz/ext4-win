@@ -237,9 +237,8 @@ struct buffer_head *ext3_bread(struct ext2_icb *icb, struct inode *inode,
 
     PEXT2_MCB   Mcb = CONTAINING_RECORD(inode, EXT2_MCB, Inode);
 
-    /* for symlink file, read it's target instead */
-    if (NULL != Mcb && IsMcbSymLink(Mcb))
-        Mcb = Mcb->Target;
+    /* Map this inode's blocks. Path traversal supplies the target inode for
+     * followed opens, whereas a block-backed symlink owns its payload blocks. */
     if (NULL == Mcb) {
         *err = -EINVAL;
         return NULL;

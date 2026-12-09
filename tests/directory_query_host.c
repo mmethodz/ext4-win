@@ -50,6 +50,10 @@ static EXT2_SUPER_BLOCK Super;
 static const UCHAR *Image;
 static ULONG ImageBytes, Fetches, FetchBytes, ShortRead, FailRead, InodeLoads, Lookups, Allocations, Decodes;
 static struct inode Inodes[8192];
+static EXT2_MCB LinkEntries[8], LinkTargets[8];
+static ULONG LinkNumbers[8], LinkStatuses[8];
+static BOOLEAN LinkCached[8];
+static ULONG LinkCalls, LinkLastUid, LinkLastGid, LinkLastRole;
 static EXT2_FILLDIR_CONTEXT Fill;
 static ULONG DxCalls;
 static int DxResult;
@@ -84,14 +88,65 @@ NTSTATUS Ext2QueueRequest(PEXT2_IRP_CONTEXT context) { return STATUS_PENDING; }
 NTSTATUS Ext2CompleteIrpContext(PEXT2_IRP_CONTEXT context, NTSTATUS status) {
     context->Irp->IoStatus.Status = status; return status;
 }
-PEXT2_MCB Ext2SearchMcb(PEXT2_VCB vcb, PEXT2_MCB parent, PUNICODE_STRING name) { ++Lookups; return NULL; }
+static int HostLinkSlot(PUNICODE_STRING name) {
+    ULONG offset = 0, index, number;
+    while (offset + 8 <= ImageBytes) {
+        const EXT2_DIR_ENTRY2 *entry = (const EXT2_DIR_ENTRY2 *)(Image + offset);
+        ULONG length = entry->name_len, step = entry->rec_len;
+        if (step < 8 || step > ImageBytes - offset) break;
+        if (length * sizeof(WCHAR) == name->Length && length <= step - 8) {
+            for (index = 0; index < length; ++index)
+                if ((UCHAR)entry->name[index] != name->Buffer[index]) break;
+            if (index == length) {
+                number = entry->inode;
+                for (index = 0; index < 8; ++index)
+                    if (LinkNumbers[index] == number) return (int)index;
+            }
+        }
+        offset += step;
+    }
+    return -1;
+}
+PEXT2_MCB Ext2SearchMcb(PEXT2_VCB vcb, PEXT2_MCB parent, PUNICODE_STRING name) {
+    int slot;
+    ++Lookups; slot = HostLinkSlot(name);
+    if (slot < 0 || !LinkCached[slot]) return NULL;
+    Ext2ReferMcb((&LinkEntries[slot])); return &LinkEntries[slot];
+}
 NTSTATUS Ext2FollowLink(PEXT2_IRP_CONTEXT context, PEXT2_VCB vcb, PEXT2_MCB parent, PEXT2_MCB mcb, ULONG depth) {
     return STATUS_NOT_SUPPORTED;
 }
 NTSTATUS Ext2LookupFile(PEXT2_IRP_CONTEXT context, PEXT2_VCB vcb, PUNICODE_STRING name,
-                        PEXT2_MCB parent, PEXT2_MCB *mcb, ULONG depth) { *mcb = NULL; return STATUS_NOT_SUPPORTED; }
+                        PEXT2_MCB parent, PEXT2_MCB *mcb, ULONG depth) {
+    int slot = HostLinkSlot(name);
+    *mcb = NULL;
+    if (slot < 0 || !(depth & EXT2_LOOKUP_NOT_FOLLOW)) return STATUS_NOT_SUPPORTED;
+    *mcb = &LinkEntries[slot]; Ext2ReferMcb((*mcb)); return STATUS_SUCCESS;
+}
+NTSTATUS Ext4ResolveSymlink(PEXT2_IRP_CONTEXT context, PEXT2_VCB vcb, PEXT2_MCB parent,
+                            PEXT2_MCB mcb, ULONG depth, PEXT2_MCB *target) {
+    ULONG slot;
+    ++LinkCalls;
+    LinkLastUid = context->ReaderIds.Uid; LinkLastGid = context->ReaderIds.Gid;
+    LinkLastRole = Ext2IsPublicOpen(context) ? EXT2_ROLE_PUBLIC : EXT2_ROLE_ROOT;
+    *target = NULL;
+    for (slot = 0; slot < 8; ++slot) if (LinkNumbers[slot] == mcb->Inode.i_ino) {
+        if (!NT_SUCCESS(LinkStatuses[slot])) return LinkStatuses[slot];
+        *target = &LinkTargets[slot]; Ext2ReferMcb((*target)); return STATUS_SUCCESS;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
 BOOLEAN Ext2IsSpecialSystemFile(PUNICODE_STRING name, BOOLEAN directory) { return FALSE; }
 int Ext2CheckInodeAccess(PEXT2_VCB vcb, struct inode *inode, int attempt) { return (inode->i_mode & 0200) != 0; }
+BOOLEAN Ext2ReaderAllowed(PEXT2_IRP_CONTEXT context, struct inode *inode, ULONG required) {
+    ULONG bits = inode->i_mode;
+    if (context->ReaderIds.Uid != EXT4CTL_NO_ID) {
+        if (context->ReaderIds.Uid == inode->i_uid) bits >>= 6;
+        else if (context->ReaderIds.Gid == inode->i_gid) bits >>= 3;
+        else bits &= bits >> 3;
+    }
+    return (bits & required) == required;
+}
 BOOLEAN Ext2LoadInode(PEXT2_VCB vcb, struct inode *inode) {
     ULONG number = inode->i_ino;
     ++InodeLoads;
@@ -128,6 +183,10 @@ __declspec(dllexport) VOID HostDirectoryReset(const UCHAR *image, ULONG bytes, U
     RtlZeroMemory(&File, sizeof(File)); RtlZeroMemory(&Irp, sizeof(Irp));
     RtlZeroMemory(&Stack, sizeof(Stack)); RtlZeroMemory(&Super, sizeof(Super));
     RtlZeroMemory(Inodes, sizeof(Inodes));
+    RtlZeroMemory(LinkEntries, sizeof(LinkEntries)); RtlZeroMemory(LinkTargets, sizeof(LinkTargets));
+    RtlZeroMemory(LinkNumbers, sizeof(LinkNumbers)); RtlZeroMemory(LinkCached, sizeof(LinkCached));
+    RtlZeroMemory(LinkStatuses, sizeof(LinkStatuses));
+    LinkCalls = LinkLastUid = LinkLastGid = LinkLastRole = 0;
     Image = image; ImageBytes = bytes; Fetches = FetchBytes = ShortRead = FailRead = InodeLoads = 0;
     Lookups = Allocations = Decodes = 0;
     DxCalls = DxReleases = DxRefills = 0; DxResult = 0; DxName = "indexed";
@@ -140,6 +199,7 @@ __declspec(dllexport) VOID HostDirectoryReset(const UCHAR *image, ULONG bytes, U
     Mcb.Inode.i_mode = S_IFDIR | 0755; Mcb.Inode.i_sb = &Vcb.sb; Mcb.FileAttr = FILE_ATTRIBUTE_DIRECTORY;
     Fcb.Mcb = &Mcb; Fcb.Inode = &Mcb.Inode; Fcb.Vcb = &Vcb; Fcb.Identifier.Type = EXT2FCB; Fcb.Identifier.Size = sizeof(Fcb);
     Ccb.Identifier.Type = EXT2CCB; Ccb.Identifier.Size = sizeof(Ccb); Ccb.Flags = CCB_PUBLIC_READER;
+    Ccb.OpenRole = EXT2_ROLE_PUBLIC; Ccb.OpenIds.Uid = 1000; Ccb.OpenIds.Gid = 100;
     Device.DeviceExtension = &Vcb; File.FsContext = &Fcb; File.FsContext2 = &Ccb;
     Context.Identifier.Type = EXT2ICX; Context.Identifier.Size = sizeof(Context);
     Context.DeviceObject = &Device; Context.FileObject = &File; Context.Irp = &Irp;
@@ -154,6 +214,38 @@ __declspec(dllexport) VOID HostDirectoryInode(ULONG number, ULONGLONG size, ULON
 }
 __declspec(dllexport) VOID HostDirectoryBlocks(ULONG number, ULONGLONG sectors) {
     if (number < 8192) Inodes[number].i_blocks = sectors;
+}
+__declspec(dllexport) VOID HostDirectoryLink(ULONG slot, ULONG number, ULONG mode,
+    ULONG status, BOOLEAN cached, BOOLEAN staleDirectory) {
+    if (slot >= 8 || number >= 8192) return;
+    LinkNumbers[slot] = number; LinkStatuses[slot] = status;
+    LinkCached[slot] = cached; LinkEntries[slot].Inode = Inodes[number];
+    LinkEntries[slot].Inode.i_ino = number; LinkEntries[slot].Refercount = 1;
+    LinkEntries[slot].FileAttr = FILE_ATTRIBUTE_REPARSE_POINT |
+        (staleDirectory ? FILE_ATTRIBUTE_DIRECTORY : 0);
+    LinkTargets[slot].Inode.i_mode = mode; LinkTargets[slot].Refercount = 1;
+}
+__declspec(dllexport) VOID HostDirectoryOpeningIdentity(ULONG role, ULONG uid, ULONG gid) {
+    Ccb.OpenRole = role; Ccb.OpenIds.Uid = uid; Ccb.OpenIds.Gid = gid;
+    /* A deferred query context has no valid create subject. Its stale values
+     * must never replace the directory handle's opening identity. */
+    Context.ReaderIds.Uid = 0; Context.ReaderIds.Gid = 0;
+    ClearFlag(Context.Flags, IRP_CONTEXT_FLAG_PUBLIC_READER);
+}
+__declspec(dllexport) VOID HostDirectoryLinkIdentity(ULONG slot, ULONG uid, ULONG gid) {
+    if (slot < 8) { LinkTargets[slot].Inode.i_uid = uid; LinkTargets[slot].Inode.i_gid = gid; }
+}
+__declspec(dllexport) ULONG HostDirectoryLinkMetric(ULONG index) {
+    switch (index) {
+    case 0: return LinkCalls;
+    case 1: return LinkLastUid;
+    case 2: return LinkLastGid;
+    case 3: return LinkLastRole;
+    case 4: return LinkEntries[0].FileAttr;
+    case 5: return LinkEntries[0].Refercount;
+    case 6: return LinkTargets[0].Refercount;
+    default: return 0;
+    }
 }
 __declspec(dllexport) VOID HostDirectoryChecksums(ULONG seed) {
     Super.s_feature_ro_compat |= EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;

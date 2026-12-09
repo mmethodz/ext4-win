@@ -100,6 +100,10 @@ class Harness:
         signatures = {'HostDirectoryReset': ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_ubyte], None),
                       'HostDirectoryInode': ([C.c_uint32, C.c_uint64, C.c_uint32], None),
                       'HostDirectoryBlocks': ([C.c_uint32, C.c_uint64], None),
+                      'HostDirectoryLink': ([C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.c_ubyte, C.c_ubyte], None),
+                      'HostDirectoryOpeningIdentity': ([C.c_uint32, C.c_uint32, C.c_uint32], None),
+                      'HostDirectoryLinkIdentity': ([C.c_uint32, C.c_uint32, C.c_uint32], None),
+                      'HostDirectoryLinkMetric': ([C.c_uint32], C.c_uint32),
                       'HostDirectoryChecksums': ([C.c_uint32], None),
                       'HostDirectoryIndex': ([C.c_ubyte, C.c_ubyte, C.c_int], None),
                       'HostDirectoryDxChange': ([], None),
@@ -268,6 +272,56 @@ def main():
         assert rows[0]['attributes'] & 0x10 and rows[0]['size'] == 0
         assert rows[1]['attributes'] & 2 and rows[2]['attributes'] & 1
         assert rows[3]['attributes'] & 0x400 and rows[3]['size'] == 9
+        # Production record formatting resolves a symlink only for a local
+        # directory-type hint. The resolver is mocked here; independent path
+        # and guest tests exercise actual link decoding and traversal.
+        links = [(70, 'bin'), (71, 'file-link'), (72, 'dangling'), (73, 'private-link')]
+        link_image, _ = directory(links)
+        for cached in (False, True):
+            for fi in INFO_LENGTH:
+                h.reset(link_image, links)
+                for slot, (number, name) in enumerate(links):
+                    dll.HostDirectoryInode(number, 7 + slot, 0o120777)
+                    dll.HostDirectoryLink(slot, number, 0o40755 if slot in (0, 3) else 0o100644,
+                        0 if slot < 2 else (0xc0000034 if slot == 2 else 0xc0000022), cached, True)
+                dll.HostDirectoryOpeningIdentity(2, 1000, 100)
+                status, data = h.query(fi=fi)
+                assert status == SUCCESS
+                link_rows = unpack(data, fi)
+                assert [row['name'] for row in link_rows] == [name for _, name in links]
+                if fi == 12:
+                    assert dll.HostDirectoryLinkMetric(0) == 0
+                    assert dll.HostDirectoryInodeLoads() == 0 and dll.HostDirectoryLookups() == 0
+                    continue
+                assert [row['size'] for row in link_rows] == [7, 8, 9, 10]
+                assert all(row['attributes'] & 0x400 for row in link_rows)
+                assert [bool(row['attributes'] & 0x10) for row in link_rows] == [True, False, False, False]
+                assert [dll.HostDirectoryLinkMetric(i) for i in range(4)] == [4, 1000, 100, 2]
+                assert dll.HostDirectoryLinkMetric(4) == 0x410  # Shared cached hint is untouched.
+                assert dll.HostDirectoryLinkMetric(5) == dll.HostDirectoryLinkMetric(6) == 1
+                if fi in (2, 3, 37, 38):
+                    assert struct.unpack_from('<I', data, 64)[0] == 0xa000000c
+                if fi in (37, 38):
+                    assert struct.unpack_from('<q', data, 96 if fi == 37 else 72)[0] == 70
+        h.reset(link_image, links)
+        dll.HostDirectoryInode(70, 7, 0o120777)
+        dll.HostDirectoryLink(0, 70, 0o40755, 0, True, True)
+        dll.HostDirectoryOpeningIdentity(0, 0, 0)
+        unknown = unpack(h.query(flags=SINGLE)[1])[0]
+        assert unknown['attributes'] & 0x400 and not unknown['attributes'] & 0x10
+        assert dll.HostDirectoryLinkMetric(0) == 0
+        h.reset(link_image, links)
+        dll.HostDirectoryInode(70, 7, 0o120777)
+        dll.HostDirectoryLink(0, 70, 0o40700, 0, True, False)
+        dll.HostDirectoryLinkIdentity(0, 1000, 2000)
+        dll.HostDirectoryOpeningIdentity(2, 1000, 100)
+        assert unpack(h.query(flags=SINGLE)[1])[0]['attributes'] & 0x10
+        dll.HostDirectoryOpeningIdentity(2, 0xffffffff, 0xffffffff)
+        assert not unpack(h.query(flags=SINGLE | RESTART)[1])[0]['attributes'] & 0x10
+        dll.HostDirectoryOpeningIdentity(1, 0xffffffff, 0xffffffff)
+        assert unpack(h.query(flags=SINGLE | RESTART)[1])[0]['attributes'] & 0x10
+        assert dll.HostDirectoryLinkMetric(4) == 0x400
+        assert dll.HostDirectoryLinkMetric(5) == dll.HostDirectoryLinkMetric(6) == 1
         h.reset(image, entries)
         dll.HostDirectoryInode(20, 1 << 40, 0o100644)
         dll.HostDirectoryBlocks(20, 16)
@@ -440,6 +494,11 @@ def main():
                       first_oversize_name_resume=True, lengths_allocation_attributes=True,
                       common_indexed_fill_callback_entries=600, common_fill_name_pool_allocations=0,
                       common_fill_name_decodes=600, names_only_inode_loads_and_lookups=0,
+                      symlink_directory_hints_from_opening_identity=True,
+                      symlink_inode_size_id_and_tag_preserved=True,
+                      dangling_denied_and_unknown_identity_links_visible=True,
+                      symlink_hints_do_not_modify_shared_mcb=True,
+                      warm_symlink_hint_changes_with_handle_identity=True,
                       root_dot_and_empty_root_behavior=True,
                       nonindexed_dir_index_feature_uses_linear=True, indexed_routing_and_bad_index_refusal=True,
                       explicit_indexed_restart_releases_cached_names_at_zero_cookie=True,

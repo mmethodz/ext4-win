@@ -123,7 +123,7 @@ def check(directory):
         assert dll.TestStreamAllocation(row['allocated'] // 512, logical, 0, C.byref(actual), C.byref(preserved)) == 0
         assert actual.value == row['allocated'] and preserved.value == logical
         assert dll.TestStreamAllocation(row['allocated'] // 512, logical, 1, C.byref(actual), C.byref(preserved)) == 0
-        assert actual.value == logical and preserved.value == logical
+        assert actual.value == row['allocated'] and preserved.value == logical
         results.append({k: v for k, v in row.items() if k != 'raw'})
     actual, preserved = C.c_int64(-1), C.c_int64(-1)
     assert dll.TestStreamAllocation((1 << 63) // 512, 4096, 0, C.byref(actual), C.byref(preserved)) != 0
@@ -139,9 +139,9 @@ def check(directory):
         assert dll.TestRawAllocation(C.create_string_buffer(bytes(disk)), C.create_string_buffer(bytes(raw)), C.byref(actual)) == 0
         assert actual.value == ((1 << 32) + 3) * unit
     report = dict(result='pass', accounting='ext4 inode-accounted space, including possible EA/metadata; per-name hardlinks are not unique totals', cases=results,
-                  huge_file_units='pass', overflow='rejected', cache_logical_size='preserved', reparse='preserved', image_removed=True)
+                  huge_file_units='pass', overflow='rejected', cache_logical_size='preserved', followed_symlink_allocation='target inode', image_removed=True)
     (directory / 'report.json').write_text(json.dumps(report, indent=2))
-    print('Real inode allocation matches Linux for all-hole, partial, preallocated, dense and hardlink cases; huge-file units, overflow and cache/reparse preservation passed.')
+    print('Real inode allocation matches Linux for sparse, preallocated, dense, hardlink and followed-symlink cases; huge-file units, overflow and cached logical sizes passed.')
 
 
 if __name__ == '__main__':

@@ -13,6 +13,8 @@
 #include "ext4writemount.h"
 #include "ext4inode_cache.h"
 #include "ext4identity_cache.h"
+#include "ext4lookup.h"
+#include "ext4open.h"
 
 /* GLOBALS ***************************************************************/
 
@@ -1349,23 +1351,6 @@ out:
     return Status;
 }
 
-VOID
-Ext2InitializeReparseData(IN PREPARSE_DATA_BUFFER RDB, USHORT PathBufferLength)
-{
-    ASSERT(FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.SubstituteNameOffset) ==
-           REPARSE_DATA_BUFFER_HEADER_SIZE);
-    RDB->ReparseTag = IO_REPARSE_TAG_SYMLINK;
-    RDB->ReparseDataLength = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) -
-                             FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer) +
-                             PathBufferLength * sizeof(WCHAR);
-    RDB->Reserved = 0;
-    RDB->SymbolicLinkReparseBuffer.SubstituteNameOffset = PathBufferLength;
-    RDB->SymbolicLinkReparseBuffer.SubstituteNameLength = PathBufferLength;
-    RDB->SymbolicLinkReparseBuffer.PrintNameOffset = 0;
-    RDB->SymbolicLinkReparseBuffer.PrintNameLength = PathBufferLength;
-    RDB->SymbolicLinkReparseBuffer.Flags = SYMLINK_FLAG_RELATIVE;
-    RtlZeroMemory(&RDB->SymbolicLinkReparseBuffer.PathBuffer, PathBufferLength * 2);
-}
 
 NTSTATUS
 Ext2ReadSymlink (
@@ -1388,135 +1373,167 @@ Ext2ReadSymlink (
 }
 
 NTSTATUS
-Ext2GetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
+Ext4ReadSymlinkTarget(PEXT2_IRP_CONTEXT Context, PEXT2_VCB Vcb,
+    PEXT2_MCB Mcb, PUNICODE_STRING Target)
 {
-    PIRP                        Irp = NULL;
-    PIO_STACK_LOCATION          IrpSp;
-    PEXTENDED_IO_STACK_LOCATION EIrpSp;
+    NTSTATUS status;
+    PUCHAR bytes = NULL;
+    PWCHAR name = NULL;
+    ULONG length, capacity, decoded = 0, read = 0, i;
+    ULONGLONG attributeSectors;
+    BOOLEAN fast;
 
-    PDEVICE_OBJECT      DeviceObject;
+    if (!Target) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Target, sizeof(*Target));
+    if (!Vcb || !Mcb || !S_ISLNK(Mcb->Inode.i_mode)) return STATUS_NOT_A_REPARSE_POINT;
+    if (Mcb->Inode.i_size <= 0 || Mcb->Inode.i_size > 4095 ||
+        Mcb->Inode.i_flags & (EXT4_ENCRYPT_FL | EXT4_INLINE_DATA_FL))
+        return STATUS_IO_REPARSE_DATA_INVALID;
+    length = (ULONG)Mcb->Inode.i_size;
+    attributeSectors = Mcb->Inode.i_file_acl ? Vcb->BlockSize >> 9 : 0;
+    if (Vcb->SuperBlock->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EA_INODE)
+        fast = length < sizeof(Mcb->Inode.i_block);
+    else {
+        if (Mcb->Inode.i_blocks < attributeSectors) return STATUS_DISK_CORRUPT_ERROR;
+        fast = Mcb->Inode.i_blocks == attributeSectors;
+    }
+    if ((fast && (length >= sizeof(Mcb->Inode.i_block) ||
+                  Mcb->Inode.i_flags & EXT4_EXTENTS_FL)) ||
+        (!fast && length >= Vcb->BlockSize))
+        return STATUS_IO_REPARSE_DATA_INVALID;
 
-    PEXT2_VCB           Vcb = NULL;
-    PEXT2_CCB           Ccb = NULL;
-    PEXT2_MCB           Mcb = NULL;
-
-    NTSTATUS            Status = STATUS_UNSUCCESSFUL;
-    BOOLEAN             MainResourceAcquired = FALSE;
-
-    PVOID               OutputBuffer;
-    ULONG               OutputBufferLength;
-    ULONG               BytesRead = 0;
-
-    PREPARSE_DATA_BUFFER RDB;
-
-    UNICODE_STRING  UniName;
-    OEM_STRING      OemName;
-    
-    PCHAR           OemNameBuffer = NULL;
-    int             OemNameLength = 0, i;
-
-    Ccb = IrpContext->Ccb;
-    ASSERT(Ccb != NULL);
-    ASSERT((Ccb->Identifier.Type == EXT2CCB) &&
-           (Ccb->Identifier.Size == sizeof(EXT2_CCB)));
-    DeviceObject = IrpContext->DeviceObject;
-    Vcb = (PEXT2_VCB) DeviceObject->DeviceExtension;
-    Mcb = IrpContext->Fcb->Mcb;
-    Irp = IrpContext->Irp;
-    IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    
-    __try {
-
-        if (!Mcb || !IsInodeSymLink(&Mcb->Inode) ||
-            !IsFlagOn(Ccb->Flags, CCB_OPEN_REPARSE_POINT)) {
-            Status = STATUS_NOT_A_REPARSE_POINT;
-            __leave;
-        }
-        
-        OutputBuffer  = (PVOID)Irp->AssociatedIrp.SystemBuffer;
-        OutputBufferLength = IrpSp->Parameters.FileSystemControl.OutputBufferLength;
-
-        RDB = (PREPARSE_DATA_BUFFER)OutputBuffer;
-        if (!RDB) {
-            Status = STATUS_INVALID_PARAMETER;
-            __leave;
-        }
-        if (OutputBufferLength < sizeof(REPARSE_DATA_BUFFER)) {
-            Status = STATUS_BUFFER_OVERFLOW;
-            __leave;
-        }
-
-        OemNameLength = (ULONG)Mcb->Inode.i_size;
-        if (OemNameLength > USHRT_MAX) {
-            Status = STATUS_INVALID_PARAMETER;
-            __leave;
-        }
-        OemName.Length = (USHORT)OemNameLength;
-        OemName.MaximumLength = OemNameLength + 1;
-        OemNameBuffer = OemName.Buffer = Ext2AllocatePool(NonPagedPool,
-                                          OemName.MaximumLength,
-                                          'NL2E');
-        if (!OemNameBuffer) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            __leave;
-        }
-
-        Status = Ext2ReadSymlink(IrpContext,
-                                 Vcb,
-                                 Mcb,
-                                 OemNameBuffer,
-                                 OemNameLength,
-                                 &BytesRead
-                                );
-        OemName.Buffer[OemName.Length] = '\0';
-        for (i = 0;i < OemName.Length;i++) {
-            if (OemName.Buffer[i] == '/') {
-                OemName.Buffer[i] = '\\';
+    bytes = Ext2AllocatePool(PagedPool, length, 'NL2E');
+    if (!bytes) return STATUS_INSUFFICIENT_RESOURCES;
+    if (fast) {
+        RtlCopyMemory(bytes, Mcb->Inode.i_block, length);
+        status = STATUS_SUCCESS;
+    } else {
+        status = Ext2ReadSymlink(Context, Vcb, Mcb, bytes, length, &read);
+        if (NT_SUCCESS(status) && read != length) status = STATUS_DISK_CORRUPT_ERROR;
+    }
+    if (NT_SUCCESS(status)) {
+        capacity = length * sizeof(WCHAR) + sizeof(WCHAR);
+        name = Ext2AllocatePool(PagedPool, capacity, 'NL2E');
+        if (!name) status = STATUS_INSUFFICIENT_RESOURCES;
+        else status = Ext4DecodeUtf8(bytes, length, name, capacity - sizeof(WCHAR), &decoded);
+    }
+    if (NT_SUCCESS(status)) {
+        /* Literal POSIX backslashes/colons must never become NT separators,
+         * device prefixes or named streams. Dot components stay with lookup. */
+        for (i = 0; i < decoded / sizeof(WCHAR); ++i) {
+            WCHAR value = name[i];
+            if (value < 32 || value == 127 || value == L'\\' || value == L':' ||
+                value == L'*' || value == L'?' || value == L'"' ||
+                value == L'<' || value == L'>' || value == L'|') {
+                status = STATUS_IO_REPARSE_DATA_INVALID;
+                break;
             }
-        }
-
-        if (OutputBufferLength - FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) > USHRT_MAX) {
-            UniName.Length = USHRT_MAX;
-        } else {
-            UniName.Length = (USHORT)OutputBufferLength - FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
-        }
-        UniName.MaximumLength = UniName.Length;
-        UniName.Length = (USHORT)Ext2OEMToUnicodeSize(Vcb, &OemName);
-        Irp->IoStatus.Information = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) + 2 * UniName.Length;
-        if (UniName.MaximumLength < 2*UniName.Length) {
-            Status = STATUS_BUFFER_TOO_SMALL;
-            __leave;
-        }
-
-        Ext2InitializeReparseData(RDB, UniName.Length);
-        UniName.Buffer = RDB->SymbolicLinkReparseBuffer.PathBuffer;
-        /*
-            (PWCHAR)((PUCHAR)&
-             + RDB->SymbolicLinkReparseBuffer.SubstituteNameOffset);
-         */
-        Ext2OEMToUnicode(Vcb, &UniName, &OemName);
-        RtlMoveMemory( (PUCHAR)RDB->SymbolicLinkReparseBuffer.PathBuffer +
-                               RDB->SymbolicLinkReparseBuffer.SubstituteNameOffset,
-                       UniName.Buffer, UniName.Length);
-        
-        Status = STATUS_SUCCESS;
-
-    } __finally {
-        
-        if (OemNameBuffer) {
-            Ext2FreePool(OemNameBuffer, 'NL2E');
-        }
-
-        if (!AbnormalTermination()) {
-            if (Status == STATUS_PENDING || Status == STATUS_CANT_WAIT) {
-                Status = Ext2QueueRequest(IrpContext);
-            } else {
-                Ext2CompleteIrpContext(IrpContext, Status);
-            }
+            if (value == L'/') name[i] = L'\\';
         }
     }
-    
-    return Status;
+    Ext2FreePool(bytes, 'NL2E');
+    if (!NT_SUCCESS(status)) {
+        if (name) Ext2FreePool(name, 'NL2E');
+        return status;
+    }
+    name[decoded / sizeof(WCHAR)] = 0;
+    Target->Buffer = name;
+    Target->Length = (USHORT)decoded;
+    Target->MaximumLength = (USHORT)capacity;
+    return STATUS_SUCCESS;
+}
+
+/* FsContext is a VCB on a raw-volume handle. Read only the common identifier
+ * until the file/handle types and their originating file object are known. */
+static BOOLEAN Ext4ReparseFileHandle(PEXT2_IRP_CONTEXT Context)
+{
+    PEXT2_FCB fcb = Context->Fcb;
+    PEXT2_CCB ccb = Context->Ccb;
+    if (!Context->FileObject || !fcb || !ccb ||
+        Context->FileObject->FsContext != fcb || Context->FileObject->FsContext2 != ccb ||
+        fcb->Identifier.Type != EXT2FCB || fcb->Identifier.Size != sizeof(EXT2_FCB) ||
+        ccb->Identifier.Type != EXT2CCB || ccb->Identifier.Size != sizeof(EXT2_CCB))
+        return FALSE;
+    return fcb->Vcb && fcb->Vcb->Identifier.Type == EXT2VCB &&
+           fcb->Vcb->Identifier.Size == sizeof(EXT2_VCB) &&
+           fcb->Mcb && fcb->Mcb->Identifier.Type == EXT2MCB &&
+           fcb->Mcb->Identifier.Size == sizeof(EXT2_MCB);
+}
+
+NTSTATUS
+Ext2GetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
+{
+    PIRP irp = IrpContext->Irp;
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    PEXT2_CCB ccb = IrpContext->Ccb;
+    PEXT2_MCB mcb = NULL;
+    PEXT2_VCB vcb = NULL;
+    UNICODE_STRING target = {0}, volume = {0};
+    NTSTATUS status = STATUS_NOT_A_REPARSE_POINT;
+    PREPARSE_DATA_BUFFER output = irp->AssociatedIrp.SystemBuffer;
+    ULONG capacity = stack->Parameters.FileSystemControl.OutputBufferLength;
+    ULONG header = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+    ULONG prefixBytes = 0, substituteBytes, total;
+    BOOLEAN absolute;
+    static const WCHAR prefix[] = L"\\??\\";
+
+    irp->IoStatus.Information = 0;
+    __try {
+        if (!Ext4ReparseFileHandle(IrpContext)) __leave;
+        mcb = IrpContext->Fcb->Mcb;
+        vcb = IrpContext->Fcb->Vcb;
+        if (!IsInodeSymLink(&mcb->Inode) ||
+            !IsFlagOn(ccb->Flags, CCB_OPEN_REPARSE_POINT))
+            __leave;
+        if (!output) { status = STATUS_INVALID_PARAMETER; __leave; }
+        status = Ext4ReadSymlinkTarget(IrpContext, vcb, mcb, &target);
+        if (!NT_SUCCESS(status)) __leave;
+        absolute = target.Buffer[0] == L'\\';
+        if (absolute) {
+            /* An ext4 absolute target belongs to this volume. Only a volume
+             * name returned by Windows may introduce an NT namespace prefix. */
+            status = IoVolumeDeviceToDosName(vcb->TargetDeviceObject, &volume);
+            if (!NT_SUCCESS(status)) __leave;
+            if (!volume.Length || !volume.Buffer || (volume.Length & 1)) {
+                status = STATUS_IO_REPARSE_DATA_INVALID;
+                __leave;
+            }
+            if (volume.Buffer[0] != L'\\') prefixBytes = sizeof(prefix) - sizeof(WCHAR);
+        }
+        substituteBytes = prefixBytes + volume.Length + target.Length;
+        /* Print name shares the target suffix of the substitute name. Counted
+         * strings may overlap, and this keeps long ext4 targets within 16 KiB. */
+        total = header + substituteBytes;
+        if (total > MAXIMUM_REPARSE_DATA_BUFFER_SIZE || substituteBytes > MAXUSHORT) {
+            status = STATUS_IO_REPARSE_DATA_INVALID;
+            __leave;
+        }
+        if (capacity < total) { status = STATUS_BUFFER_TOO_SMALL; __leave; }
+        RtlZeroMemory(output, total);
+        output->ReparseTag = IO_REPARSE_TAG_SYMLINK;
+        output->ReparseDataLength = (USHORT)(total - REPARSE_DATA_BUFFER_HEADER_SIZE);
+        output->SymbolicLinkReparseBuffer.SubstituteNameOffset = 0;
+        output->SymbolicLinkReparseBuffer.SubstituteNameLength = (USHORT)substituteBytes;
+        output->SymbolicLinkReparseBuffer.PrintNameOffset = (USHORT)(prefixBytes + volume.Length);
+        output->SymbolicLinkReparseBuffer.PrintNameLength = target.Length;
+        output->SymbolicLinkReparseBuffer.Flags = absolute ? 0 : SYMLINK_FLAG_RELATIVE;
+        if (prefixBytes) RtlCopyMemory(output->SymbolicLinkReparseBuffer.PathBuffer, prefix, prefixBytes);
+        if (volume.Length) RtlCopyMemory((PUCHAR)output->SymbolicLinkReparseBuffer.PathBuffer + prefixBytes,
+                                        volume.Buffer, volume.Length);
+        RtlCopyMemory((PUCHAR)output->SymbolicLinkReparseBuffer.PathBuffer + prefixBytes + volume.Length,
+                      target.Buffer, target.Length);
+        irp->IoStatus.Information = total;
+        status = STATUS_SUCCESS;
+    } __finally {
+        if (volume.Buffer) ExFreePool(volume.Buffer);
+        if (target.Buffer) Ext2FreePool(target.Buffer, 'NL2E');
+        if (!AbnormalTermination()) {
+            if (status == STATUS_PENDING || status == STATUS_CANT_WAIT)
+                status = Ext2QueueRequest(IrpContext);
+            else Ext2CompleteIrpContext(IrpContext, status);
+        }
+    }
+    return status;
 }
 
 NTSTATUS
@@ -1926,11 +1943,24 @@ Ext2UserFsRequest (IN PEXT2_IRP_CONTEXT IrpContext)
                      IoStackLocation)->Parameters.FileSystemControl.FsControlCode;
 #endif
 
-    if ((FsControlCode == FSCTL_SET_REPARSE_POINT || FsControlCode == FSCTL_DELETE_REPARSE_POINT) &&
-        !IsExt2FsDevice(IrpContext->DeviceObject) &&
-        IsVcbReadOnly((PEXT2_VCB)IrpContext->DeviceObject->DeviceExtension)) {
-        Ext2CompleteIrpContext(IrpContext, STATUS_MEDIA_WRITE_PROTECTED);
-        return STATUS_MEDIA_WRITE_PROTECTED;
+    if (FsControlCode == FSCTL_SET_REPARSE_POINT || FsControlCode == FSCTL_DELETE_REPARSE_POINT) {
+        PEXT2_VCB vcb;
+        if (IsExt2FsDevice(IrpContext->DeviceObject)) {
+            Ext2CompleteIrpContext(IrpContext, STATUS_INVALID_DEVICE_REQUEST);
+            return STATUS_INVALID_DEVICE_REQUEST;
+        }
+        if (!Ext4ReparseFileHandle(IrpContext)) {
+            Ext2CompleteIrpContext(IrpContext, STATUS_NOT_A_REPARSE_POINT);
+            return STATUS_NOT_A_REPARSE_POINT;
+        }
+        vcb = IrpContext->Fcb->Vcb;
+        if (IsVcbReadOnly(vcb) || vcb->VolumeTx) {
+            /* The native writer has no symlink mutation transaction. Never
+             * route its no-follow handles into the inherited direct writer. */
+            Status = IsVcbReadOnly(vcb) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_SUPPORTED;
+            Ext2CompleteIrpContext(IrpContext, Status);
+            return Status;
+        }
     }
     switch (FsControlCode) {
 

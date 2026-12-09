@@ -46,6 +46,19 @@ Ordinary opens refuse an existing POSIX access ACL rather than treating its grou
 
 `volumes list` shows disk and partition numbers, ext4 UUID, block size and mount mode for mounted filesystems. It also lists Linux-data partitions from Windows' partition tables, including their GPT partition GUIDs. A partition type alone cannot distinguish ext4 from another Linux filesystem.
 
+## Symbolic links
+
+On a merged `/usr` installation mounted at `L:`, `L:\bin` follows the Linux link `bin -> usr/bin`, and `L:\lib` follows `lib -> usr/lib`. You can enter either directory in Explorer or use it from the shell.
+
+```powershell
+Get-ChildItem -LiteralPath 'L:\bin'
+Set-Location -LiteralPath 'L:\lib'
+```
+
+Relative targets start at the link's containing directory. Absolute targets start at the root of the same ext4 volume. Each target component uses Linux spelling and the caller's directory search permissions. Directory listings and link inspection report a reparse point and mark it as a directory when the caller can reach a searchable directory target. A dangling link remains visible. An ordinary file open follows the link to its target. [Windows symbolic link behavior](https://learn.microsoft.com/en-us/windows/win32/fileio/symbolic-link-effects-on-file-systems-functions)
+
+The driver reads UTF-8 targets stored in the inode or in a data block. It refuses target names that cannot be represented safely as Windows path components, encrypted or inline-data-format links, and creation or deletion of link objects. In a sticky, world-writable directory, following a link requires the link owner to match the caller or the directory owner. [Linux protected symlinks](https://docs.kernel.org/admin-guide/sysctl/fs.html#protected-symlinks)
+
 ## Drive letters
 
 Use the GPT partition GUID printed by `volumes list`. Replace `{PARTITION-GUID}` with the one from the disposable guest disk. Choose one mount command.
@@ -105,7 +118,13 @@ Copy the package to the disposable guest. In elevated PowerShell choose either i
 .\Install-Ext4.ps1 -MapAccount "EXAMPLE-PC\ExampleUser" -Uid 1000 -Gid 1000
 ```
 
-Setup installs the INF, starts `Ext2Fsd` and `Ext4Mount`, and applies the optional mapping through the running driver. On subsequent boots the Service Control Manager starts the filesystem driver as a dependency of the automatic arrival service. An existing service of the same name requires review before replacement. The package uses the Windows primitive-driver installation model. [Microsoft primitive driver installation](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver)
+Setup installs the INF, starts `Ext2Fsd` and `Ext4Mount`, and applies the optional mapping through the running driver. On subsequent boots the Service Control Manager starts the filesystem driver as a dependency of the automatic arrival service. The package uses the Windows primitive-driver installation model. [Microsoft primitive driver installation](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver)
+
+For an existing ext4-win installation, run the following command in an elevated 64-bit PowerShell **from the new package directory**. The `-Upgrade` option verifies the existing driver and arrival service, checks that the package is newer and signed by the same certificate, and submits the INF to Windows Setup. Restart Windows to load the new filesystem driver. The existing user mappings and permanent drive letters carry over.
+
+```powershell
+.\Install-Ext4.ps1 -Upgrade
+```
 
 The Hyper-V integration harness provisions an offline disposable Server 2025 x64 guest. It expects the evaluation ISO at `build\downloads\windows-server-2025-evaluation-en-us.iso` and the generated fixture at `build\tests\ext4-native.vhd`. Build the guest package in PowerShell 7, then run the second command from elevated 64-bit Windows PowerShell after reviewing the evaluation terms.
 

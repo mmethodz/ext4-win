@@ -14,6 +14,7 @@
 #include "ext4rename_tx.h"
 #include "ext4unlink_tx.h"
 #include "ext4truncate_tx.h"
+#include "ext4lookup.h"
 #include "linux\ext4.h"
 #include "linux\ext4_xattr.h"
 
@@ -43,6 +44,21 @@ static int Ext2IterateAllEa(struct ext4_xattr_ref *xattr_ref, struct ext4_xattr_
     return EXT4_XATTR_ITERATE_CONT;
 }
 
+static ULONG Ext2QueryFileAttributes(PEXT2_IRP_CONTEXT Context, PEXT2_VCB Vcb,
+    PEXT2_CCB Ccb, PEXT2_MCB Mcb)
+{
+    ULONG attributes = Mcb->FileAttr;
+    if (S_ISLNK(Mcb->Inode.i_mode)) {
+        /* A no-follow handle identifies the link inode. Directory type comes
+         * from a private resolution bounded by this handle's opening identity. */
+        attributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+        attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+        if (Ext4SymlinkDirectoryForHandle(Context, Vcb, Ccb, Mcb->Parent, &Mcb->ShortName, &Mcb))
+            attributes |= FILE_ATTRIBUTE_DIRECTORY;
+    }
+    return attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
+}
+
 NTSTATUS
 Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
 {
@@ -52,6 +68,7 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
     PEXT2_VCB               Vcb = NULL;
     PEXT2_FCB               Fcb = NULL;
     PEXT2_MCB               Mcb = NULL;
+    PEXT2_MCB               NameMcb = NULL;
     PEXT2_CCB               Ccb = NULL;
     PIRP                    Irp = NULL;
     PIO_STACK_LOCATION      IoStackLocation;
@@ -59,6 +76,7 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
     ULONG                   Length;
     PVOID                   Buffer;
     BOOLEAN                 FcbResourceAcquired = FALSE;
+    ULONG                   FileAttributes;
 
     __try {
 
@@ -116,14 +134,22 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
         ASSERT(Ccb != NULL);
         ASSERT((Ccb->Identifier.Type == EXT2CCB) &&
                (Ccb->Identifier.Size == sizeof(EXT2_CCB)));
-        Mcb = Ccb->SymLink;
-        if (!Mcb)
-            Mcb = Fcb->Mcb;
+        /* The FCB describes the opened stream, including a followed link's
+         * target. Keep the requested alias only for pathname information. */
+        Mcb = Fcb->Mcb;
+        NameMcb = Ccb->SymLink ? Ccb->SymLink : Mcb;
 
         Irp = IrpContext->Irp;
         IoStackLocation = IoGetCurrentIrpStackLocation(Irp);
         FileInformationClass =
             IoStackLocation->Parameters.QueryFile.FileInformationClass;
+        FileAttributes = Mcb->FileAttr;
+        if (FileInformationClass == FileBasicInformation ||
+            FileInformationClass == FileStandardInformation ||
+            FileInformationClass == FileAllInformation ||
+            FileInformationClass == FileNetworkOpenInformation ||
+            FileInformationClass == FileAttributeTagInformation)
+            FileAttributes = Ext2QueryFileAttributes(IrpContext, Vcb, Ccb, Mcb);
 
         Length = IoStackLocation->Parameters.QueryFile.Length;
         Buffer = Irp->AssociatedIrp.SystemBuffer;
@@ -147,13 +173,7 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             FileBasicInformation->LastWriteTime = Mcb->LastWriteTime;
             FileBasicInformation->ChangeTime = Mcb->ChangeTime;
 
-            FileBasicInformation->FileAttributes = Mcb->FileAttr;
-            if (IsLinkInvalid(Mcb)) {
-                ClearFlag(FileBasicInformation->FileAttributes, FILE_ATTRIBUTE_DIRECTORY);
-            }
-            if (FileBasicInformation->FileAttributes == 0) {
-                FileBasicInformation->FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            }
+            FileBasicInformation->FileAttributes = FileAttributes;
 
             Irp->IoStatus.Information = sizeof(FILE_BASIC_INFORMATION);
             Status = STATUS_SUCCESS;
@@ -182,7 +202,7 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
                 FSI->Directory = FALSE;
                 FSI->AllocationSize.QuadPart = 0;
                 FSI->EndOfFile.QuadPart = 0;
-            } else if (IsMcbDirectory(Mcb)) {
+            } else if (FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 FSI->Directory = TRUE;
                 FSI->AllocationSize.QuadPart = 0;
                 FSI->EndOfFile.QuadPart = 0;
@@ -253,20 +273,20 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             ULONG   BytesToCopy = 0;
 
             if (Length < (ULONG)FIELD_OFFSET(FILE_NAME_INFORMATION, FileName) +
-                    Mcb->FullName.Length) {
+                    NameMcb->FullName.Length) {
                 BytesToCopy = Length - FIELD_OFFSET(FILE_NAME_INFORMATION, FileName);
                 Status = STATUS_BUFFER_OVERFLOW;
             } else {
-                BytesToCopy = Mcb->FullName.Length;
+                BytesToCopy = NameMcb->FullName.Length;
                 Status = STATUS_SUCCESS;
             }
 
             FileNameInformation = (PFILE_NAME_INFORMATION) Buffer;
-            FileNameInformation->FileNameLength = Mcb->FullName.Length;
+            FileNameInformation->FileNameLength = NameMcb->FullName.Length;
 
             RtlCopyMemory(
                 FileNameInformation->FileName,
-                Mcb->FullName.Buffer,
+                NameMcb->FullName.Buffer,
                 BytesToCopy );
 
             Irp->IoStatus.Information = BytesToCopy +
@@ -332,13 +352,7 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             FileBasicInformation->LastWriteTime = Mcb->LastWriteTime;
             FileBasicInformation->ChangeTime = Mcb->ChangeTime;
 
-            FileBasicInformation->FileAttributes = Mcb->FileAttr;
-            if (IsMcbSymLink(Mcb) && IsFileDeleted(Mcb->Target)) {
-                ClearFlag(FileBasicInformation->FileAttributes, FILE_ATTRIBUTE_DIRECTORY);
-            }
-            if (FileBasicInformation->FileAttributes == 0) {
-                FileBasicInformation->FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            }
+            FileBasicInformation->FileAttributes = FileAttributes;
 
             FSI->NumberOfLinks = Mcb->Inode.i_nlink;
 
@@ -351,7 +365,7 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
                 FSI->Directory = FALSE;
                 FSI->AllocationSize.QuadPart = 0;
                 FSI->EndOfFile.QuadPart = 0;
-            } else if (IsDirectory(Fcb)) {
+            } else if (FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 FSI->Directory = TRUE;
                 FSI->AllocationSize.QuadPart = 0;
                 FSI->EndOfFile.QuadPart = 0;
@@ -370,15 +384,15 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             FilePositionInformation->CurrentByteOffset =
                 FileObject->CurrentByteOffset;
 
-            FileNameInformation->FileNameLength = Mcb->ShortName.Length;
+            FileNameInformation->FileNameLength = NameMcb->ShortName.Length;
 
             if (Length < sizeof(FILE_ALL_INFORMATION) +
-                    Mcb->ShortName.Length - sizeof(WCHAR)) {
+                    NameMcb->ShortName.Length - sizeof(WCHAR)) {
                 Irp->IoStatus.Information = sizeof(FILE_ALL_INFORMATION);
                 Status = STATUS_BUFFER_OVERFLOW;
                 RtlCopyMemory(
                     FileNameInformation->FileName,
-                    Mcb->ShortName.Buffer,
+                    NameMcb->ShortName.Buffer,
                     Length - FIELD_OFFSET(FILE_ALL_INFORMATION,
                                           NameInformation.FileName)
                 );
@@ -387,12 +401,12 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
 
             RtlCopyMemory(
                 FileNameInformation->FileName,
-                Mcb->ShortName.Buffer,
-                Mcb->ShortName.Length
+                NameMcb->ShortName.Buffer,
+                NameMcb->ShortName.Length
             );
 
             Irp->IoStatus.Information = sizeof(FILE_ALL_INFORMATION) +
-                                        Mcb->ShortName.Length - sizeof(WCHAR);
+                                        NameMcb->ShortName.Length - sizeof(WCHAR);
 
             Status = STATUS_SUCCESS;
         }
@@ -416,12 +430,12 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
 
             PFNOI = (PFILE_NETWORK_OPEN_INFORMATION) Buffer;
 
-            PFNOI->FileAttributes = Mcb->FileAttr;
+            PFNOI->FileAttributes = FileAttributes;
             if (IsLinkInvalid(Mcb)) {
                 ClearFlag(PFNOI->FileAttributes, FILE_ATTRIBUTE_DIRECTORY);
                 PFNOI->AllocationSize.QuadPart = 0;
                 PFNOI->EndOfFile.QuadPart = 0;
-            } else if (IsDirectory(Fcb)) {
+            } else if (FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 PFNOI->AllocationSize.QuadPart = 0;
                 PFNOI->EndOfFile.QuadPart = 0;
             } else {
@@ -458,14 +472,9 @@ Ext2QueryFileInformation (IN PEXT2_IRP_CONTEXT IrpContext)
             }
 
             FATI = (PFILE_ATTRIBUTE_TAG_INFORMATION) Buffer;
-            FATI->FileAttributes = Mcb->FileAttr;
-            if (IsLinkInvalid(Mcb)) {
-                ClearFlag(FATI->FileAttributes, FILE_ATTRIBUTE_DIRECTORY);
-            }
-            if (FATI->FileAttributes == 0) {
-                FATI->FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            }
-            FATI->ReparseTag = IO_REPARSE_TAG_RESERVED_ZERO;
+            FATI->FileAttributes = FileAttributes;
+            FATI->ReparseTag = S_ISLNK(Mcb->Inode.i_mode) ?
+                IO_REPARSE_TAG_SYMLINK : IO_REPARSE_TAG_RESERVED_ZERO;
             Irp->IoStatus.Information = sizeof(FILE_ATTRIBUTE_TAG_INFORMATION);
             Status = STATUS_SUCCESS;
         }

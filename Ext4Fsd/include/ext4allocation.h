@@ -17,9 +17,9 @@ static __inline NTSTATUS Ext4FileReportedAllocation(PEXT2_FCB Fcb, PEXT2_CCB Ccb
                                                    PLARGE_INTEGER Size)
 {
     *Size = Fcb->Header.AllocationSize;
-    /* Preserve legacy reparse/special-file reporting. Only an ordinary regular
-     * stream gets the new physical-accounting result. */
-    if (S_ISREG(Fcb->Inode->i_mode) && (!Ccb || !Ccb->SymLink) &&
+    /* The FCB describes the opened stream, including a followed link target.
+     * Only a regular stream gets inode physical accounting. */
+    if (S_ISREG(Fcb->Inode->i_mode) &&
         !IsInodeSymLink(&Fcb->Mcb->Inode))
         return Ext4InodeAccountedSize(Fcb->Inode, Size);
     return STATUS_SUCCESS;

@@ -532,8 +532,7 @@ Ext2ReadFile(IN PEXT2_IRP_CONTEXT IrpContext)
             __leave;
         }
 
-        if ((IsSymLink(Fcb) && IsFileDeleted(Fcb->Mcb->Target)) ||
-            IsFileDeleted(Fcb->Mcb)) {
+        if (IsFileDeleted(Fcb->Mcb)) {
             Status = STATUS_FILE_DELETED;
             __leave;
         }

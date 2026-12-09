@@ -24,7 +24,6 @@ extern PEXT2_GLOBAL Ext2Global;
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, Ext2IsNameValid)
-#pragma alloc_text(PAGE, Ext2FollowLink)
 #pragma alloc_text(PAGE, Ext2IsSpecialSystemFile)
 #pragma alloc_text(PAGE, Ext2LookupFile)
 #pragma alloc_text(PAGE, Ext2ScanDir)
@@ -65,161 +64,83 @@ Ext2IsNameValid(PUNICODE_STRING FileName)
     return TRUE;
 }
 
-NTSTATUS
-Ext2FollowLink (
-    IN PEXT2_IRP_CONTEXT    IrpContext,
-    IN PEXT2_VCB            Vcb,
-    IN PEXT2_MCB            Parent,
-    IN PEXT2_MCB            Mcb,
-    IN ULONG                Linkdep
-)
+#define EXT4_LOOKUP_POSIX_COMPONENTS 0x4000000
+#define EXT4_MAX_TOTAL_LINKS 40
+
+static NTSTATUS Ext4LookupFileInternal(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
+    PUNICODE_STRING FullName, PEXT2_MCB Parent, PEXT2_MCB *Result,
+    ULONG Linkdep, PULONG FollowBudget);
+
+/* Return a caller-specific reference. A cached link target must never carry
+ * another Windows token's traversal decision into this open. */
+static NTSTATUS Ext4ResolveSymlinkInternal(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
+    PEXT2_MCB Parent, PEXT2_MCB Mcb, ULONG Linkdep, PULONG FollowBudget, PEXT2_MCB *Target)
 {
-    NTSTATUS        Status = STATUS_LINK_FAILED;
+    UNICODE_STRING name = {0};
+    NTSTATUS status;
+    ULONG uid = Ext2IsPublicOpen(IrpContext) ? IrpContext->ReaderIds.Uid : 0;
+    *Target = NULL;
+    if (!Parent || !Mcb || !S_ISLNK(Mcb->Inode.i_mode)) return STATUS_INVALID_PARAMETER;
+    /* Match Linux protected_symlinks=1 in sticky world-writable directories.
+     * The root role also follows this ownership rule. A no-follow readlink
+     * open never enters this resolver and remains independently available. */
+    if ((Parent->Inode.i_mode & (S_ISVTX | 0002)) == (S_ISVTX | 0002) &&
+        Mcb->Inode.i_uid != Parent->Inode.i_uid &&
+        (uid == EXT4CTL_NO_ID || Mcb->Inode.i_uid != uid))
+        return STATUS_ACCESS_DENIED;
+    if (!*FollowBudget || Linkdep >= EXT2_MAX_NESTED_LINKS || IoGetRemainingStackSize() < 4096)
+        return STATUS_TOO_MANY_LINKS;
+    --*FollowBudget;
+    if (Mcb->Inode.i_needs_acl) return STATUS_NOT_SUPPORTED;
+    status = Ext4ReadSymlinkTarget(IrpContext, Vcb, Mcb, &name);
+    if (!NT_SUCCESS(status)) return status;
+    status = Ext4LookupFileInternal(IrpContext, Vcb, &name, Parent, Target,
+        (Linkdep + 1) | EXT4_LOOKUP_POSIX_COMPONENTS, FollowBudget);
+    Ext2FreePool(name.Buffer, 'NL2E');
+    /* Creation through a missing target requires a separate namespace
+     * transaction. Do not mistake a dangling link for a missing link name. */
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE)
+        status = STATUS_OBJECT_PATH_NOT_FOUND;
+    return status;
+}
 
-    UNICODE_STRING  UniName;
-    OEM_STRING      OemName;
-    BOOLEAN         bOemBuffer = FALSE;
+NTSTATUS Ext4ResolveSymlink(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
+    PEXT2_MCB Parent, PEXT2_MCB Mcb, ULONG Linkdep, PEXT2_MCB *Target)
+{
+    ULONG budget = EXT4_MAX_TOTAL_LINKS;
+    return Ext4ResolveSymlinkInternal(IrpContext, Vcb, Parent, Mcb,
+        Linkdep, &budget, Target);
+}
 
-    PEXT2_MCB       Target = NULL;
 
-    USHORT          i;
+NTSTATUS
+Ext2LookupFile(PEXT2_IRP_CONTEXT IrpContext, PEXT2_VCB Vcb,
+    PUNICODE_STRING FullName, PEXT2_MCB Parent, PEXT2_MCB *Result, ULONG Linkdep)
+{
+    ULONG budget = EXT4_MAX_TOTAL_LINKS;
+    return Ext4LookupFileInternal(IrpContext, Vcb, FullName, Parent, Result, Linkdep, &budget);
+}
 
-    __try {
-
-        RtlZeroMemory(&UniName, sizeof(UNICODE_STRING));
-        RtlZeroMemory(&OemName, sizeof(OEM_STRING));
-
-        /* exit if we jump into a possible symlink forever loop */
-        if ((Linkdep + 1) > EXT2_MAX_NESTED_LINKS ||
-            IoGetRemainingStackSize() < 1024) {
-            __leave;
-        }
-
-        /* read the symlink target path */
-        if (!Mcb->Inode.i_blocks) {
-
-            OemName.Buffer = (PUCHAR) (&Mcb->Inode.i_block[0]);
-            OemName.Length = (USHORT)Mcb->Inode.i_size;
-            OemName.MaximumLength = OemName.Length + 1;
-
-        } else {
-
-            OemName.Length = (USHORT)Mcb->Inode.i_size;
-            OemName.MaximumLength = OemName.Length + 1;
-            OemName.Buffer = Ext2AllocatePool(PagedPool,
-                                              OemName.MaximumLength,
-                                              'NL2E');
-            if (OemName.Buffer == NULL) {
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                __leave;
-            }
-            bOemBuffer = TRUE;
-            RtlZeroMemory(OemName.Buffer, OemName.MaximumLength);
-
-            Status = Ext2ReadSymlink(
-                         IrpContext,
-                         Vcb,
-                         Mcb,
-                         OemName.Buffer,
-                         (ULONG)(Mcb->Inode.i_size),
-                         NULL);
-            if (!NT_SUCCESS(Status)) {
-                __leave;
-            }
-        }
-
-        /* convert Linux slash to Windows backslash */
-        for (i=0; i < OemName.Length; i++) {
-            if (OemName.Buffer[i] == '/') {
-                OemName.Buffer[i] = '\\';
-            }
-        }
-
-        /* convert oem string to unicode string */
-        UniName.MaximumLength = (USHORT)Ext2OEMToUnicodeSize(Vcb, &OemName);
-        if (UniName.MaximumLength <= 0) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            __leave;
-        }
-
-        UniName.MaximumLength += 2;
-        UniName.Buffer = Ext2AllocatePool(PagedPool,
-                                          UniName.MaximumLength,
-                                          'NL2E');
-        if (UniName.Buffer == NULL) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            __leave;
-        }
-        RtlZeroMemory(UniName.Buffer, UniName.MaximumLength);
-        Status = Ext2OEMToUnicode(Vcb, &UniName, &OemName);
-        if (!NT_SUCCESS(Status)) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            __leave;
-        }
-
-        /* search the real target */
-        Status = Ext2LookupFile(
-                     IrpContext,
-                     Vcb,
-                     &UniName,
-                     Parent,
-                     &Target,
-                     Linkdep
-                 );
-        if (Target == NULL) {
-            Status = STATUS_LINK_FAILED;
-        }
-
-        if (Target == NULL /* link target doesn't exist */      ||
-            Target == Mcb  /* symlink points to itself */       ||
-            IsMcbSpecialFile(Target) /* target not resolved*/   ||
-            IsFileDeleted(Target)  /* target deleted */         ) {
-
-            if (Target) {
-                ASSERT(Target->Refercount > 0);
-                Ext2DerefMcb(Target);
-            }
-            ClearLongFlag(Mcb->Flags, MCB_TYPE_SYMLINK);
-            SetLongFlag(Mcb->Flags, MCB_TYPE_SPECIAL);
-            Mcb->Target = NULL;
-
-        } else if (IsMcbSymLink(Target)) {
-
-            ASSERT(Target->Refercount > 0);
-            ASSERT(Target->Target != NULL);
-            Ext2ReferMcb(Target->Target);
-            Mcb->Target = Target->Target;
-            Ext2DerefMcb(Target);
-            ASSERT(!IsMcbSymLink(Target->Target));
-            SetLongFlag(Mcb->Flags, MCB_TYPE_SYMLINK);
-            ClearLongFlag(Mcb->Flags, MCB_TYPE_SPECIAL);
-            ASSERT(Mcb->Target->Refercount > 0);
-            
-        } else {
-
-            Mcb->Target = Target;
-            SetLongFlag(Mcb->Flags, MCB_TYPE_SYMLINK);
-            ClearLongFlag(Mcb->Flags, MCB_TYPE_SPECIAL);
-            ASSERT(Mcb->Target->Refercount > 0);
-        }
-
-        /* add directory flag to file attribute */
-        if (Mcb->Target && IsMcbDirectory(Mcb->Target)) {
-            Mcb->FileAttr |= FILE_ATTRIBUTE_DIRECTORY;
-        }
-
-    } __finally {
-
-        if (bOemBuffer) {
-            Ext2FreePool(OemName.Buffer, 'NL2E');
-        }
-
-        if (UniName.Buffer) {
-            Ext2FreePool(UniName.Buffer, 'NL2E');
-        }
+/* Linux target payloads have case-sensitive byte semantics, even when a
+ * Windows-typed path would accept the driver's unambiguous folded match. */
+static NTSTATUS Ext4ScanLinkComponent(PEXT2_IRP_CONTEXT Context, PEXT2_VCB Vcb,
+    PEXT2_MCB Parent, PUNICODE_STRING Name, PULONG Inode, struct dentry **Entry)
+{
+    UCHAR encoded[255];
+    ULONG bytes = 0;
+    NTSTATUS status;
+    if (!Vcb->Codepage.PageTable || _stricmp(Vcb->Codepage.PageTable->charset, "utf8"))
+        return STATUS_NOT_SUPPORTED;
+    status = Ext4EncodeUtf8(Name->Buffer, Name->Length, encoded, sizeof(encoded), &bytes);
+    if (!NT_SUCCESS(status)) return status;
+    status = Ext2ScanDir(Context, Vcb, Parent, Name, Inode, Entry);
+    if (NT_SUCCESS(status) && ((*Entry)->d_name.len != bytes ||
+        RtlCompareMemory((*Entry)->d_name.name, encoded, bytes) != bytes)) {
+        Ext2FreeEntry(*Entry);
+        *Entry = NULL;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-
-    return Status;
+    return status;
 }
 
 BOOLEAN
@@ -271,73 +192,67 @@ Ext2IsSpecialSystemFile(
     return FALSE;
 }
 
-NTSTATUS
-Ext2LookupFile (
+static NTSTATUS
+Ext4LookupFileInternal (
     IN PEXT2_IRP_CONTEXT    IrpContext,
     IN PEXT2_VCB            Vcb,
     IN PUNICODE_STRING      FullName,
     IN PEXT2_MCB            Parent,
     OUT PEXT2_MCB *         Ext2Mcb,
-    IN ULONG                Linkdep
+    IN ULONG                Linkdep,
+    IN PULONG               FollowBudget
 )
 {
     NTSTATUS        Status = STATUS_OBJECT_NAME_NOT_FOUND;
     UNICODE_STRING  FileName;
-    PEXT2_MCB       Mcb = NULL;
+    PEXT2_MCB       Mcb = NULL, startingTarget = NULL;
     struct dentry  *de = NULL;
 
     USHORT          i = 0, End;
     ULONG           Inode;
     WCHAR           CanonicalName[255];
 
-    BOOLEAN         bParent = FALSE;
     BOOLEAN         bDirectory = FALSE;
     BOOLEAN         LockAcquired = FALSE;
     BOOLEAN         bNotFollow = FALSE;
+    BOOLEAN         exactComponents;
 
     __try {
 
         ExAcquireResourceExclusiveLite(&Vcb->McbLock, TRUE);
         LockAcquired = TRUE;
 
+        exactComponents = IsFlagOn(Linkdep, EXT4_LOOKUP_POSIX_COMPONENTS);
         bNotFollow = IsFlagOn(Linkdep, EXT2_LOOKUP_NOT_FOLLOW);
         Linkdep = ClearFlag(Linkdep, EXT2_LOOKUP_FLAG_MASK);
 
         *Ext2Mcb = NULL;
 
-        DEBUG(DL_RES, ("Ext2LookupFile: %wZ\n", FullName));
+        if (!FullName || (FullName->Length & 1) || (FullName->Length && !FullName->Buffer)) {
+            Status = STATUS_OBJECT_NAME_INVALID;
+            __leave;
+        }
+        if (exactComponents && (!Vcb->Codepage.PageTable ||
+            _stricmp(Vcb->Codepage.PageTable->charset, "utf8"))) {
+            Status = STATUS_NOT_SUPPORTED;
+            __leave;
+        }
 
         /* check names and parameters */
         if (FullName->Length && FullName->Buffer[0] == L'\\') {
             Parent = Vcb->McbTree;
-        } else if (Parent) {
-            bParent = TRUE;
-        } else {
+        } else if (!Parent) {
             Parent = Vcb->McbTree;
         }
 
-        /* make sure the parent is NULL */
-        if (!IsMcbDirectory(Parent)) {
-            Status =  STATUS_NOT_A_DIRECTORY;
-            __leave;
+        if (S_ISLNK(Parent->Inode.i_mode)) {
+            Status = Ext4ResolveSymlinkInternal(IrpContext, Vcb, Parent->Parent, Parent,
+                Linkdep, FollowBudget, &startingTarget);
+            if (!NT_SUCCESS(Status)) __leave;
+            Parent = startingTarget;
         }
-
-        /* use symlink's target as parent directory */
-        if ((Ext2IsPublicOpen(IrpContext) || Vcb->VolumeTx) && S_ISLNK(Parent->Inode.i_mode)) {
-            Status = STATUS_ACCESS_DENIED;
-            __leave;
-        }
-        if (IsMcbSymLink(Parent)) {
-            Parent = Parent->Target;
-            ASSERT(!IsMcbSymLink(Parent));
-            if (IsFileDeleted(Parent)) {
-                Status =  STATUS_NOT_A_DIRECTORY;
-                __leave;
-            }
-        }
-
-        if (NULL == Parent) {
-            Status =  STATUS_NOT_A_DIRECTORY;
+        if (!S_ISDIR(Parent->Inode.i_mode) || IsFileDeleted(Parent)) {
+            Status = STATUS_NOT_A_DIRECTORY;
             __leave;
         }
 
@@ -378,22 +293,10 @@ Ext2LookupFile (
                 FileName.Length = (USHORT)((i - Start) * 2);
 
                 /* make sure the parent is NULL */
-                if (!IsMcbDirectory(Parent)) {
+                if (!S_ISDIR(Parent->Inode.i_mode)) {
                     Status =  STATUS_NOT_A_DIRECTORY;
                     Ext2DerefMcb(Parent);
                     break;
-                }
-
-                if (IsMcbSymLink(Parent)) {
-                    if (IsFileDeleted(Parent->Target)) {
-                        Status =  STATUS_NOT_A_DIRECTORY;
-                        Ext2DerefMcb(Parent);
-                        break;
-                    } else {
-                        Ext2ReferMcb(Parent->Target);
-                        Ext2DerefMcb(Parent);
-                        Parent = Parent->Target;
-                    }
                 }
 
                 /* ext4-win, 2026-12-01: every component requires search, including cache hits. */
@@ -404,12 +307,19 @@ Ext2LookupFile (
                 }
                 /* search cached Mcb nodes */
                 Mcb = Ext2SearchMcbWithoutLock(Parent, &FileName);
+                if (Mcb && exactComponents && !Ext2IsDot(&FileName) && !Ext2IsDotDot(&FileName) &&
+                    RtlCompareUnicodeString(&Mcb->ShortName, &FileName, FALSE)) {
+                    Ext2DerefMcb(Mcb);
+                    Mcb = NULL;
+                }
                 if (!Mcb && Vcb->Codepage.PageTable &&
                     !_stricmp(Vcb->Codepage.PageTable->charset, "utf8")) {
                     OEM_STRING disk;
                     UNICODE_STRING canonical;
                     de = NULL;
-                    Status = Ext2ScanDir(IrpContext, Vcb, Parent, &FileName, &Inode, &de);
+                    Status = exactComponents ?
+                        Ext4ScanLinkComponent(IrpContext, Vcb, Parent, &FileName, &Inode, &de) :
+                        Ext2ScanDir(IrpContext, Vcb, Parent, &FileName, &Inode, &de);
                     if (!NT_SUCCESS(Status)) { Ext2DerefMcb(Parent); break; }
                     disk.Buffer = de->d_name.name;
                     disk.Length = disk.MaximumLength = (USHORT)de->d_name.len;
@@ -425,28 +335,11 @@ Ext2LookupFile (
                 if (Mcb) {
                     if (de) { Ext2FreeEntry(de); de = NULL; }
 
-                    if ((Ext2IsPublicOpen(IrpContext) || Vcb->VolumeTx) && S_ISLNK(Mcb->Inode.i_mode)) {
-                        Ext2DerefMcb(Mcb);
-                        Ext2DerefMcb(Parent);
-                        Status = STATUS_ACCESS_DENIED;
-                        break;
-                    }
                     /* derefer the parent Mcb */
                     Ext2DerefMcb(Parent);
                     Status = STATUS_SUCCESS;
                     Parent = Mcb;
 
-                    if (IsMcbSymLink(Mcb) && IsFileDeleted(Mcb->Target) &&
-                        Mcb->Refercount == 1) {
-
-                        ASSERT(Mcb->Target);
-                        ASSERT(Mcb->Target->Refercount > 0);
-                        Ext2DerefMcb(Mcb->Target);
-                        Mcb->Target = NULL;
-                        ClearLongFlag(Mcb->Flags, MCB_TYPE_SYMLINK);
-                        SetLongFlag(Mcb->Flags, MCB_TYPE_SPECIAL);
-                        Mcb->FileAttr = FILE_ATTRIBUTE_NORMAL;
-                    }
 
                 } else {
 
@@ -460,18 +353,20 @@ Ext2LookupFile (
                     }
 
                     /* seach the disk */
-                    if (!de) Status = Ext2ScanDir (
-                                 IrpContext,
-                                 Vcb,
-                                 Parent,
-                                 &FileName,
-                                 &Inode,
-                                 &de);
+                    if (!de) Status = exactComponents ?
+                        Ext4ScanLinkComponent(IrpContext, Vcb, Parent, &FileName, &Inode, &de) :
+                        Ext2ScanDir(IrpContext, Vcb, Parent, &FileName, &Inode, &de);
 
                     if (NT_SUCCESS(Status)) {
 
                         /* check it's real parent */
-                        ASSERT (!IsMcbSymLink(Parent));
+                        ASSERT(S_ISDIR(Parent->Inode.i_mode));
+
+                        if ((ULONG)Parent->FullName.Length + FileName.Length + sizeof(WCHAR) > 65532) {
+                            Status = STATUS_NAME_TOO_LONG;
+                            Ext2DerefMcb(Parent);
+                            break;
+                        }
 
                         /* allocate Mcb ... */
                         Mcb = Ext2AllocateMcb(Vcb, &FileName, &Parent->FullName, 0);
@@ -494,12 +389,6 @@ Ext2LookupFile (
                             break;
                         }
 
-                        if ((Ext2IsPublicOpen(IrpContext) || Vcb->VolumeTx) && S_ISLNK(Mcb->Inode.i_mode)) {
-                            Ext2FreeMcb(Vcb, Mcb);
-                            Ext2DerefMcb(Parent);
-                            Status = STATUS_ACCESS_DENIED;
-                            break;
-                        }
                         /* set inode attribute */
                         if (!Ext2CheckFileAccess(Vcb, Mcb, Ext2FileCanWrite)) {
                             SetFlag(Mcb->FileAttr, FILE_ATTRIBUTE_READONLY);
@@ -536,16 +425,6 @@ Ext2LookupFile (
                         else
                             Mcb->CreationTime = Ext2GetInodeTime(Mcb->Inode.i_ctime, Mcb->Inode.i_ctime_extra);
 
-                        /* process symlink */
-                        if (S_ISLNK(Mcb->Inode.i_mode) && !bNotFollow) {
-                            Ext2FollowLink( IrpContext,
-                                            Vcb,
-                                            Parent,
-                                            Mcb,
-                                            Linkdep+1
-                                          );
-                        }
-
                         /* add reference ... */
                         Ext2ReferMcb(Mcb);
 
@@ -567,6 +446,18 @@ Ext2LookupFile (
                         Ext2DerefMcb(Parent);
                         break;
                     }
+                }
+
+                /* Resolve both cold and cached links under the current subject.
+                 * NOT_FOLLOW applies only to the final component; intermediate
+                 * links must still be directories before the next component. */
+                if (S_ISLNK(Mcb->Inode.i_mode) && (!bNotFollow || i < End)) {
+                    PEXT2_MCB target = NULL;
+                    Status = Ext4ResolveSymlinkInternal(IrpContext, Vcb, Mcb->Parent,
+                        Mcb, Linkdep, FollowBudget, &target);
+                    Ext2DerefMcb(Mcb);
+                    Mcb = Parent = target;
+                    if (!NT_SUCCESS(Status)) break;
                 }
 
             } else {
@@ -597,6 +488,8 @@ Ext2LookupFile (
                 *Ext2Mcb = Mcb;
             }
         }
+
+        if (startingTarget) Ext2DerefMcb(startingTarget);
 
         if (LockAcquired) {
             ExReleaseResourceLite(&Vcb->McbLock);
@@ -693,23 +586,9 @@ Ext2ScanDir (
         Ext2ReferMcb(Parent);
 
         /* bad request ! */
-        if (!IsMcbDirectory(Parent)) {
+        if (!S_ISDIR(Parent->Inode.i_mode)) {
             Status = STATUS_NOT_A_DIRECTORY;
             __leave;
-        }
-
-        /* parent is a symlink ? */
-        if IsMcbSymLink(Parent) {
-            if (Parent->Target) {
-                Ext2ReferMcb(Parent->Target);
-                Ext2DerefMcb(Parent);
-                Parent = Parent->Target;
-                ASSERT(!IsMcbSymLink(Parent));
-            } else {
-                DbgBreak();
-                Status = STATUS_NOT_A_DIRECTORY;
-                __leave;
-            }
         }
 
         if (Vcb->Codepage.PageTable && !_stricmp(Vcb->Codepage.PageTable->charset, "utf8")) {
@@ -963,7 +842,6 @@ Ext2CreateFile(
     PIO_STACK_LOCATION  IrpSp;
     PEXT2_FCB           Fcb = NULL;
     PEXT2_MCB           Mcb = NULL;
-    PEXT2_MCB           SymLink = NULL;
     PEXT2_CCB           Ccb = NULL;
 
     PEXT2_FCB           ParentFcb = NULL;
@@ -1165,7 +1043,8 @@ Ext2CreateFile(
                      &FileName,
                      ParentMcb,
                      &Mcb,
-                     0  /* always follow link */
+                     (OpenReparsePoint || OpenTargetDirectory || (DesiredAccess & DELETE)) ?
+                         EXT2_LOOKUP_NOT_FOLLOW : 0
                     );
 McbExisting:
 
@@ -1243,14 +1122,6 @@ Dissecting:
                 /* RetMcb is already refered */
                 ParentMcb = RetMcb;
                 PathName  = RemainName;
-
-                /* symlink must use it's target */
-                if (IsMcbSymLink(ParentMcb)) {
-                    Ext2ReferMcb(ParentMcb->Target);
-                    Ext2DerefMcb(ParentMcb);
-                    ParentMcb = ParentMcb->Target;
-                    ASSERT(!IsMcbSymLink(ParentMcb));
-                }
 
                 goto Dissecting;
             }
@@ -1496,8 +1367,8 @@ Dissecting:
 
             } else {
 
-                if (DirectoryFile) {
-                    Status = STATUS_NOT_A_DIRECTORY;;
+                if (DirectoryFile && !(OpenReparsePoint && S_ISLNK(Mcb->Inode.i_mode))) {
+                    Status = STATUS_NOT_A_DIRECTORY;
                     Ext2DerefMcb(Mcb);
                     __leave;
                 }
@@ -1513,7 +1384,7 @@ Openit:
             bFcbLockAcquired = TRUE;
         }
 
-        /* Mcb should already be referred and symlink is too */
+        /* The lookup returns one referenced canonical inode or no-follow link. */
         if (Mcb) {
 
             ASSERT(Mcb->Refercount > 0);
@@ -1533,29 +1404,18 @@ Openit:
                 __leave;
             }
 
-            if ((Ext2IsPublicOpen(IrpContext) || Vcb->VolumeTx) && S_ISLNK(Mcb->Inode.i_mode)) {
-                Ext2DerefMcb(Mcb);
-                Status = STATUS_ACCESS_DENIED;
-                __leave;
-            }
-            /* refer it's target if it's a symlink, so both refered */
-            if (IsMcbSymLink(Mcb)) {
-
-                if (OpenReparsePoint) {
-                    /* set Ccb flag */
-                    CcbFlags |= CCB_OPEN_REPARSE_POINT;
-                } else if (IsFileDeleted(Mcb->Target)) {
-                    DbgBreak();
-                    SetLongFlag(Mcb->Flags, MCB_TYPE_SPECIAL);
-                    ClearLongFlag(Mcb->Flags, MCB_TYPE_SYMLINK);
-                    Ext2DerefMcb(Mcb->Target);
-                    Mcb->Target = NULL;
-                } else {
-                    SymLink = Mcb;
-                    Mcb = Mcb->Target;
-                    Ext2ReferMcb(Mcb);
-                    ASSERT (!IsMcbSymLink(Mcb));
+            if (S_ISLNK(Mcb->Inode.i_mode)) {
+                /* A no-follow handle exposes only the existing link. Namespace
+                 * or content mutations must never accidentally reach its target. */
+                if (!OpenReparsePoint || CreateDisposition != FILE_OPEN || DeleteOnClose ||
+                    (DesiredAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                        FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE)) ||
+                    Mcb->Inode.i_needs_acl) {
+                    Ext2DerefMcb(Mcb);
+                    Status = STATUS_NOT_SUPPORTED;
+                    __leave;
                 }
+                CcbFlags |= CCB_OPEN_REPARSE_POINT;
             }
 
             if (Vcb->VolumeTx && !OpenTargetDirectory && (DesiredAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
@@ -1577,7 +1437,8 @@ Openit:
                     __leave;
                 }
             }
-            if (!OpenTargetDirectory && Ext2IsPublicOpen(IrpContext) && !Ext2ReaderAllowed(IrpContext, &Mcb->Inode,
+            if (!OpenTargetDirectory && Ext2IsPublicOpen(IrpContext) && !S_ISLNK(Mcb->Inode.i_mode) &&
+                !Ext2ReaderAllowed(IrpContext, &Mcb->Inode,
                     Vcb->VolumeTx ? Ext4RequiredMode(DesiredAccess, S_ISDIR(Mcb->Inode.i_mode)) :
                     ((S_ISDIR(Mcb->Inode.i_mode) || (DesiredAccess & FILE_EXECUTE)) ? 5 : 4))) {
                 Ext2DerefMcb(Mcb);
@@ -1635,7 +1496,7 @@ Openit:
                 __leave;
             }
 
-            if (DeleteOnClose && NULL == SymLink) {
+            if (DeleteOnClose) {
                 Status = Ext2IsFileRemovable(IrpContext, Vcb, Fcb, Ccb);
                 if (!NT_SUCCESS(Status)) {
                     __leave;
@@ -1805,20 +1666,20 @@ Openit:
             if (!NT_SUCCESS(Status)) __leave;
             bShareAccessUpdated = TRUE;
 
-            Ccb = Ext2AllocateCcb(CcbFlags, SymLink);
+            Ccb = Ext2AllocateCcb(CcbFlags, NULL);
             if (!Ccb) {
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 DbgBreak();
                 __leave;
             }
+            Ccb->OpenRole = Ext2IsPublicOpen(IrpContext) ? EXT2_ROLE_PUBLIC : EXT2_ROLE_ROOT;
+            Ccb->OpenIds = IrpContext->ReaderIds;
+
 
             if (DeleteOnClose)
                 SetLongFlag(Ccb->Flags, CCB_DELETE_ON_CLOSE);
 
-            if (SymLink)
-                Ccb->filp.f_dentry = SymLink->de;
-            else
-                Ccb->filp.f_dentry = Fcb->Mcb->de;
+            Ccb->filp.f_dentry = Fcb->Mcb->de;
 
             Ccb->filp.f_version = Fcb->Mcb->Inode.i_version;
             Ext2ReferXcb(&Fcb->OpenHandleCount);
@@ -1885,12 +1746,6 @@ Openit:
 
                     if (IsDirectory(Fcb)) {
                         Status = STATUS_FILE_IS_A_DIRECTORY;
-                        __leave;
-                    }
-
-                    if (SymLink != NULL) {
-                        DbgBreak();
-                        Status = STATUS_INVALID_PARAMETER;
                         __leave;
                     }
 
@@ -2030,11 +1885,7 @@ Openit:
             Ext2ReleaseFcb(ParentFcb);
         }
 
-        /* drop SymLink's refer: If succeeds, Ext2AllocateCcb should refer
-           it already. It fails, we need release the refer to let it freed */
-        if (SymLink) {
-            Ext2DerefMcb(SymLink);
-        }
+
     }
 
     return Status;
