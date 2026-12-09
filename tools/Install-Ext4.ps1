@@ -111,11 +111,28 @@ function Get-Ext4PackageSigner([string]$Directory) {
     return $certificate
 }
 
+function Get-Ext4ServiceRegistryState([string]$Name,[switch]$AllowMissingKey) {
+    try {
+        Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        if (!$AllowMissingKey) { throw }
+        return $null
+    }
+}
+
+function Test-Ext4ServicePendingDeletion([object]$State) {
+    if ($null -eq $State) { return $false }
+    # DeleteFlag is optional. Do not query a missing registry value or use
+    # direct member access, which throws under Windows PowerShell strict mode.
+    $flag = $State.PSObject.Properties['DeleteFlag']
+    return ($null -ne $flag -and $flag.Value -eq 1)
+}
+
 function Get-Ext4UpgradePlan([string]$Directory) {
-    $driverService = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Ext2Fsd'
-    $mountService = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Ext4Mount'
+    $driverService = Get-Ext4ServiceRegistryState 'Ext2Fsd'
+    $mountService = Get-Ext4ServiceRegistryState 'Ext4Mount'
     if ($driverService.Type -ne 2 -or $mountService.Type -ne 16 -or
-        $driverService.DeleteFlag -eq 1 -or $mountService.DeleteFlag -eq 1 -or
+        (Test-Ext4ServicePendingDeletion $driverService) -or (Test-Ext4ServicePendingDeletion $mountService) -or
         @($mountService.DependOnService).Count -ne 1 -or $mountService.DependOnService[0] -ne 'Ext2Fsd') {
         throw 'Upgrade requires the existing ext4-win filesystem and arrival services without pending deletion.'
     }
@@ -161,8 +178,8 @@ if ($PSCmdlet.ParameterSetName -eq 'Map') {
 }
 $serviceNames = 'Ext2Fsd','Ext4Mount'
 $pendingRemoval = @(foreach ($name in $serviceNames) {
-    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
-    if ((Get-ItemPropertyValue -LiteralPath $key -Name DeleteFlag -ErrorAction SilentlyContinue) -eq 1) { $name }
+    $state = Get-Ext4ServiceRegistryState $name -AllowMissingKey
+    if (Test-Ext4ServicePendingDeletion $state) { $name }
 })
 if ($pendingRemoval.Count) {
     throw "Windows is still removing $($pendingRemoval -join ', '). Close any open Services or Computer Management windows. If removal is still pending, restart Windows, then run this installer again."

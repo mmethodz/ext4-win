@@ -24,6 +24,59 @@ function Reject([string]$Name,[scriptblock]$Body) {
 }
 function Require([bool]$Value,[string]$Message) { if (!$Value) { throw $Message } }
 try {
+    Pass 'optional DeleteFlag under strict Windows PowerShell' {
+        & {
+            Set-StrictMode -Version Latest
+            Require (!(Test-Ext4ServicePendingDeletion ([pscustomobject]@{Type=2}))) 'Missing DeleteFlag treated as pending.'
+            Require (!(Test-Ext4ServicePendingDeletion ([pscustomobject]@{DeleteFlag=0}))) 'Zero DeleteFlag treated as pending.'
+            Require (Test-Ext4ServicePendingDeletion ([pscustomobject]@{DeleteFlag=1})) 'Positive DeleteFlag was ignored.'
+            Require (!(Test-Ext4ServicePendingDeletion $null)) 'Missing fresh-install key treated as pending.'
+        }
+    }
+    Pass 'service key missing versus actual read failure' {
+        & {
+            Set-StrictMode -Version Latest
+            function Get-ItemProperty([string]$LiteralPath,[string]$ErrorAction) {
+                if ($LiteralPath.EndsWith('\Absent')) { throw [Management.Automation.ItemNotFoundException]::new('synthetic missing key') }
+                throw [UnauthorizedAccessException]::new('synthetic registry access denied')
+            }
+            Require ($null -eq (Get-Ext4ServiceRegistryState 'Absent' -AllowMissingKey)) 'Fresh-install absent key was not accepted.'
+            $denied=$false
+            try { Get-Ext4ServiceRegistryState 'Denied' -AllowMissingKey | Out-Null } catch [UnauthorizedAccessException] { $denied=$true }
+            Require $denied 'Registry access denial was hidden.'
+            $missing=$false
+            try { Get-Ext4ServiceRegistryState 'Absent' | Out-Null } catch [Management.Automation.ItemNotFoundException] { $missing=$true }
+            Require $missing 'Missing required upgrade service key was hidden.'
+        }
+    }
+    Pass 'both initial and upgrade checks without DeleteFlag' {
+        & {
+            Set-StrictMode -Version Latest
+            function Get-ItemProperty([string]$LiteralPath,[string]$ErrorAction) {
+                if ($LiteralPath.EndsWith('\Ext2Fsd')) { return [pscustomobject]@{Type=2;ImagePath='driver'} }
+                return [pscustomobject]@{Type=16;ImagePath='arrival';DependOnService=@('Ext2Fsd')}
+            }
+            function Resolve-Ext4ServiceBinary([string]$ImagePath,[string]$Name) { return ('C:\SyntheticPackage\'+$Name) }
+            function Get-Ext4PackageUpgrade([string]$Installed,[string]$Directory) { return [pscustomobject]@{Reached=$true} }
+            $pending=@(foreach($name in 'Ext2Fsd','Ext4Mount') {
+                $state=Get-Ext4ServiceRegistryState $name -AllowMissingKey
+                if(Test-Ext4ServicePendingDeletion $state) { $name }
+            })
+            Require ($pending.Count -eq 0) 'Initial check rejected absent optional flags.'
+            Require ((Get-Ext4UpgradePlan 'unused').Reached) 'Upgrade did not pass missing optional flags.'
+        }
+    }
+    Pass 'positive pending deletion blocks upgrade' {
+        & {
+            function Get-ItemProperty([string]$LiteralPath,[string]$ErrorAction) {
+                if ($LiteralPath.EndsWith('\Ext2Fsd')) { return [pscustomobject]@{Type=2;ImagePath='driver';DeleteFlag=1} }
+                return [pscustomobject]@{Type=16;ImagePath='arrival';DependOnService=@('Ext2Fsd')}
+            }
+            $blocked=$false
+            try { Get-Ext4UpgradePlan 'unused' | Out-Null } catch { $blocked=$_.Exception.Message -like '*pending deletion*' }
+            Require $blocked 'Pending service deletion was not blocked.'
+        }
+    }
     Pass 'native HRESULT policy' {
         foreach ($code in 0,-2146762487) { Require ([Ext4Win.PrimitivePackage]::AcceptIdentityStatus($code)) 'Valid/untrusted-root identity unexpectedly rejected.' }
         foreach ($code in -2146869232,-2146762496,-2146762495,-2146762748,5) {
