@@ -1460,6 +1460,71 @@ static BOOLEAN Ext4ReparseFileHandle(PEXT2_IRP_CONTEXT Context)
            fcb->Mcb->Identifier.Size == sizeof(EXT2_MCB);
 }
 
+static NTSTATUS Ext4ReparseVolumeName(PEXT2_VCB Vcb, PUNICODE_STRING Name)
+{
+    static const WCHAR globalRoot[] = L"\\??\\GLOBALROOT";
+    static const WCHAR deviceRoot[] = L"\\Device\\";
+    POBJECT_NAME_INFORMATION device = NULL;
+    ULONG bytes = 0, prefixBytes = sizeof(globalRoot) - sizeof(WCHAR);
+    NTSTATUS status = IoVolumeDeviceToDosName(Vcb->TargetDeviceObject, Name);
+
+    if (NT_SUCCESS(status) ||
+        (status != STATUS_NO_SUCH_FILE && status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND &&
+         status != STATUS_NOT_FOUND))
+        return status;
+    if (Name->Buffer) ExFreePool(Name->Buffer);
+    RtlZeroMemory(Name, sizeof(*Name));
+    /* A directly installed temporary DOS link has no Mount Manager name.
+     * Query the object it names, while the mount resource protects that link
+     * and device lifetime. GLOBALROOT avoids a caller's local drive aliases. */
+    ExAcquireResourceSharedLite(&Vcb->MainResource, TRUE);
+    __try {
+        if (!IsMounted(Vcb) || IsDispending(Vcb) || FlagOn(Vcb->Flags, VCB_DEVICE_REMOVED)) {
+            status = STATUS_VOLUME_DISMOUNTED;
+            __leave;
+        }
+        if (!Vcb->TemporaryLetterHandle || Vcb->TemporaryLetter < 'A' ||
+            Vcb->TemporaryLetter > 'Z' || !Vcb->RealDevice) {
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
+            __leave;
+        }
+        status = ObQueryNameString(Vcb->RealDevice, NULL, 0, &bytes);
+        if (status != STATUS_INFO_LENGTH_MISMATCH ||
+            bytes < sizeof(OBJECT_NAME_INFORMATION) || bytes > MAXUSHORT) {
+            if (NT_SUCCESS(status)) status = STATUS_OBJECT_NAME_NOT_FOUND;
+            __leave;
+        }
+        device = ExAllocatePool2(POOL_FLAG_PAGED, bytes, 'NL2E');
+        if (!device) { status = STATUS_INSUFFICIENT_RESOURCES; __leave; }
+        status = ObQueryNameString(Vcb->RealDevice, device, bytes, &bytes);
+        if (!NT_SUCCESS(status)) __leave;
+        if (!device->Name.Buffer || (device->Name.Length & 1) ||
+            device->Name.Length <= sizeof(deviceRoot) - sizeof(WCHAR) ||
+            RtlCompareMemory(device->Name.Buffer, deviceRoot, sizeof(deviceRoot) - sizeof(WCHAR)) !=
+                sizeof(deviceRoot) - sizeof(WCHAR) ||
+            prefixBytes + device->Name.Length > MAXUSHORT - sizeof(WCHAR)) {
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
+            __leave;
+        }
+        Name->Length = (USHORT)(prefixBytes + device->Name.Length);
+        Name->MaximumLength = Name->Length + sizeof(WCHAR);
+        Name->Buffer = ExAllocatePool2(POOL_FLAG_PAGED, Name->MaximumLength, 'NL2E');
+        if (!Name->Buffer) {
+            RtlZeroMemory(Name, sizeof(*Name));
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            __leave;
+        }
+        RtlCopyMemory(Name->Buffer, globalRoot, prefixBytes);
+        RtlCopyMemory((PUCHAR)Name->Buffer + prefixBytes, device->Name.Buffer, device->Name.Length);
+        Name->Buffer[Name->Length / sizeof(WCHAR)] = 0;
+        status = STATUS_SUCCESS;
+    } __finally {
+        if (device) ExFreePoolWithTag(device, 'NL2E');
+        ExReleaseResourceLite(&Vcb->MainResource);
+    }
+    return status;
+}
+
 NTSTATUS
 Ext2GetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
 {
@@ -1492,7 +1557,7 @@ Ext2GetReparsePoint (IN PEXT2_IRP_CONTEXT IrpContext)
         if (absolute) {
             /* An ext4 absolute target belongs to this volume. Only a volume
              * name returned by Windows may introduce an NT namespace prefix. */
-            status = IoVolumeDeviceToDosName(vcb->TargetDeviceObject, &volume);
+            status = Ext4ReparseVolumeName(vcb, &volume);
             if (!NT_SUCCESS(status)) __leave;
             if (!volume.Length || !volume.Buffer || (volume.Length & 1)) {
                 status = STATUS_IO_REPARSE_DATA_INVALID;
