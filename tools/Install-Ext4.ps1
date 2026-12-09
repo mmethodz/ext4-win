@@ -99,8 +99,8 @@ function Get-Ext4PackageSigner([string]$Directory) {
         if ($signature.Status -notin 'Valid','UnknownError','NotTrusted' -or !$signature.SignerCertificate) {
             throw "Upgrade rejected the $name signature ($($signature.Status)): $($signature.StatusMessage)"
         }
-        $status = [Ext4Win.PrimitivePackage]::VerifyFile($path)
-        if (![Ext4Win.PrimitivePackage]::AcceptIdentityStatus($status)) {
+        $status = [Ext4Win.PrimitivePackageV2]::VerifyFile($path)
+        if (![Ext4Win.PrimitivePackageV2]::AcceptIdentityStatus($status)) {
             throw ('Windows rejected the {0} signature (0x{1:X8}). No certificate trust was changed.' -f $name, ([long]$status -band 0xffffffffL))
         }
         if ($status) { Write-Verbose "$name has an untrusted root. Only identity preflight accepts this exact status; Windows installation policy remains authoritative." }
@@ -189,12 +189,14 @@ if ($existingServices.Count -and !$Upgrade) {
     throw "Setup found an existing service ($($existingServices -join ', ')). Use -Upgrade with a newer same-signer ext4-win package for an in-place update. To change only the account mapping, use ext4ctl users map."
 }
 if (![Environment]::Is64BitProcess) { throw 'Run this installer with 64-bit PowerShell.' }
-if (-not ('Ext4Win.PrimitivePackage' -as [type])) {
+# A previous installer may have loaded PrimitivePackage in this same process.
+# CLR types cannot be extended/replaced; keep the extended helper distinct.
+if (-not ('Ext4Win.PrimitivePackageV2' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace Ext4Win {
-    public static class PrimitivePackage {
+    public static class PrimitivePackageV2 {
         [DllImport("newdev.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         public static extern bool DiInstallDriverW(IntPtr parent, string inf, uint flags, out bool reboot);
 
@@ -256,7 +258,7 @@ if ($Upgrade) {
 }
 $reboot = $false
 Write-Verbose 'Staging the primitive driver package with Windows SetupAPI.'
-if (![Ext4Win.PrimitivePackage]::DiInstallDriverW([IntPtr]::Zero, $inf.FullName, 0, [ref]$reboot)) {
+if (![Ext4Win.PrimitivePackageV2]::DiInstallDriverW([IntPtr]::Zero, $inf.FullName, 0, [ref]$reboot)) {
     $installError = [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
     if ($Upgrade -and $installError.NativeErrorCode -eq [int]0x800B0109) {
         throw 'Windows rejected the upgrade because its signing chain ends in an untrusted root (0x800B0109). Matching the installed signer does not grant installation trust. Review the verified public signing certificate and Windows driver-signing policy; setup did not import certificates or override that policy.'

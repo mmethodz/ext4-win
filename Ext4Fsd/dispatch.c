@@ -258,6 +258,7 @@ Ext2DispatchRequest (IN PEXT2_IRP_CONTEXT IrpContext)
                 case FSCTL_REQUEST_BATCH_OPLOCK: case FSCTL_OPLOCK_BREAK_ACKNOWLEDGE:
                 case FSCTL_OPBATCH_ACK_CLOSE_PENDING: case FSCTL_OPLOCK_BREAK_NOTIFY:
                 case FSCTL_OPLOCK_BREAK_ACK_NO_2: case FSCTL_IS_VOLUME_MOUNTED:
+                case FSCTL_GET_REPARSE_POINT:
                     break;
                 default: denied = TRUE;
                 }

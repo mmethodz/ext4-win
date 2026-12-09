@@ -7,11 +7,26 @@ $source = Join-Path $root 'tools/Install-Ext4.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors) { throw ($errors | Out-String) }
+$pendingGuard = $ast.Find({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$pendingRemoval'},$true)
+if (!$pendingGuard) { throw 'Installer initial pending-deletion check is missing.' }
+$script:PendingGuardSource = $pendingGuard.Extent.Text
 foreach ($function in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ne 'Value'},$false)) {
     . ([scriptblock]::Create($function.Extent.Text))
 }
-$native = $ast.Find({param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Value.Contains('public static extern bool DiInstallDriverW')},$true)
-Add-Type -TypeDefinition $native.Value
+# Reproduce old .3 then new installer in one Windows PowerShell process.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Ext4Win {
+    public static class PrimitivePackage {
+        [DllImport("newdev.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        public static extern bool DiInstallDriverW(IntPtr parent, string inf, uint flags, out bool reboot);
+    }
+}
+'@
+$nativeGuard = $ast.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text.Contains("'Ext4Win.PrimitivePackageV2' -as [type]")},$true)
+if (!$nativeGuard) { throw 'Versioned native helper initialization is missing.' }
+. ([scriptblock]::Create($nativeGuard.Extent.Text))
 $work = Join-Path $root ('build/upgrade-check/unit-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $work
 $cases = [Collections.Generic.List[string]]::new()
@@ -24,6 +39,17 @@ function Reject([string]$Name,[scriptblock]$Body) {
 }
 function Require([bool]$Value,[string]$Message) { if (!$Value) { throw $Message } }
 try {
+    Pass 'legacy declaration and new helper in one process' {
+        Require ($null -eq [Ext4Win.PrimitivePackage].GetMethod('VerifyFile')) 'Legacy declaration unexpectedly has the new API.'
+        Require ($null -ne [Ext4Win.PrimitivePackageV2].GetMethod('VerifyFile')) 'Versioned native verifier was not loaded.'
+        $probe=Join-Path $work 'unsigned-probe.bin'
+        [IO.File]::WriteAllText($probe,'Only a generated unsigned verification input.')
+        $status=[Ext4Win.PrimitivePackageV2]::VerifyFile($probe)
+        Require (![Ext4Win.PrimitivePackageV2]::AcceptIdentityStatus($status)) 'Unsigned probe unexpectedly accepted.'
+        Remove-Item -LiteralPath $probe
+        # A second initialization is safe in the same process, too.
+        . ([scriptblock]::Create($nativeGuard.Extent.Text))
+    }
     Pass 'optional DeleteFlag under strict Windows PowerShell' {
         & {
             Set-StrictMode -Version Latest
@@ -58,11 +84,9 @@ try {
             }
             function Resolve-Ext4ServiceBinary([string]$ImagePath,[string]$Name) { return ('C:\SyntheticPackage\'+$Name) }
             function Get-Ext4PackageUpgrade([string]$Installed,[string]$Directory) { return [pscustomobject]@{Reached=$true} }
-            $pending=@(foreach($name in 'Ext2Fsd','Ext4Mount') {
-                $state=Get-Ext4ServiceRegistryState $name -AllowMissingKey
-                if(Test-Ext4ServicePendingDeletion $state) { $name }
-            })
-            Require ($pending.Count -eq 0) 'Initial check rejected absent optional flags.'
+            $serviceNames='Ext2Fsd','Ext4Mount'
+            . ([scriptblock]::Create($script:PendingGuardSource))
+            Require ($pendingRemoval.Count -eq 0) 'Initial check rejected absent optional flags.'
             Require ((Get-Ext4UpgradePlan 'unused').Reached) 'Upgrade did not pass missing optional flags.'
         }
     }
@@ -78,9 +102,9 @@ try {
         }
     }
     Pass 'native HRESULT policy' {
-        foreach ($code in 0,-2146762487) { Require ([Ext4Win.PrimitivePackage]::AcceptIdentityStatus($code)) 'Valid/untrusted-root identity unexpectedly rejected.' }
+        foreach ($code in 0,-2146762487) { Require ([Ext4Win.PrimitivePackageV2]::AcceptIdentityStatus($code)) 'Valid/untrusted-root identity unexpectedly rejected.' }
         foreach ($code in -2146869232,-2146762496,-2146762495,-2146762748,5) {
-            Require (![Ext4Win.PrimitivePackage]::AcceptIdentityStatus($code)) 'Invalid native signature status accepted.'
+            Require (![Ext4Win.PrimitivePackageV2]::AcceptIdentityStatus($code)) 'Invalid native signature status accepted.'
         }
     }
     if ($SignedPackage) {
@@ -94,7 +118,7 @@ try {
         $offset = [BitConverter]::ToUInt32($bytes,$section+20) + 16
         $bytes[$offset] = $bytes[$offset] -bxor 1; [IO.File]::WriteAllBytes($path,$bytes)
         Pass 'changed PE digest is detected by Windows' {
-            Require ([Ext4Win.PrimitivePackage]::VerifyFile($path) -eq -2146869232) 'Expected TRUST_E_BAD_DIGEST.'
+            Require ([Ext4Win.PrimitivePackageV2]::VerifyFile($path) -eq -2146869232) 'Expected TRUST_E_BAD_DIGEST.'
         }
         Reject 'changed signed SYS preflight' { Get-Ext4PackageSigner $bad }
     }
